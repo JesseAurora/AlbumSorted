@@ -3,8 +3,6 @@ import Photos
 import PhotosUI
 import AVKit
 
-// Requires Xcode 26 / iOS 26 (Liquid Glass APIs).
-
 // MARK: - App
 
 @main
@@ -18,7 +16,7 @@ struct PhotoCleanerApp: App {
 
 enum MediaFilter: String, CaseIterable, Identifiable {
     case all = "All"
-    case photos = "Photos"          // normal pictures only (no Live, no screenshots, no videos)
+    case photos = "Photos"
     case videos = "Videos"
     case screenshots = "Screenshots"
     case live = "Live"
@@ -66,6 +64,7 @@ struct MediaItem: Identifiable, Hashable, @unchecked Sendable {
     var isVideo: Bool { asset.mediaType == .video }
     var isScreenshot: Bool { asset.mediaSubtypes.contains(.photoScreenshot) }
     var isLive: Bool { asset.mediaSubtypes.contains(.photoLive) }
+    var isNormalPhoto: Bool { !isVideo && !isScreenshot && !isLive }
     var isBurst: Bool { asset.representsBurst }
     var date: Date { asset.creationDate ?? .distantPast }
 
@@ -102,7 +101,63 @@ extension PHAssetResource {
     }
 }
 
-// MARK: - Toast (top glass banner, disappears after 3 s)
+// MARK: - Liquid Glass Styling
+
+struct LiquidGlassModifier: ViewModifier {
+    var cornerRadius: CGFloat = 20
+    var tint: Color = .clear
+    var interactive: Bool = true
+
+    func body(content: Content) -> some View {
+        content
+            .background {
+                ZStack {
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .fill(.ultraThinMaterial)
+                    if tint != .clear {
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .fill(tint.opacity(0.22))
+                    }
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(interactive ? 0.34 : 0.22),
+                                    Color.white.opacity(0.05),
+                                    Color.clear
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                }
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(0.65),
+                                Color.white.opacity(0.18),
+                                Color.white.opacity(0.35)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 0.85
+                    )
+            }
+            .shadow(color: Color.black.opacity(0.14), radius: 12, x: 0, y: 6)
+    }
+}
+
+extension View {
+    func liquidGlass(cornerRadius: CGFloat = 20, tint: Color = .clear, interactive: Bool = true) -> some View {
+        modifier(LiquidGlassModifier(cornerRadius: cornerRadius, tint: tint, interactive: interactive))
+    }
+}
+
+// MARK: - Toast (top banner, disappears after 3 s)
 
 @MainActor
 final class Toaster: ObservableObject {
@@ -128,11 +183,12 @@ struct ToastLayer: ViewModifier {
                 if let t = toaster.text {
                     Text(t)
                         .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
                         .multilineTextAlignment(.center)
-                        .padding(.horizontal, 16).padding(.vertical, 10)
-                        .glassEffect(.regular, in: .rect(cornerRadius: 20))
-                        .padding(.horizontal, 12)
-                        .padding(.top, 8)
+                        .padding(.horizontal, 18).padding(.vertical, 11)
+                        .liquidGlass(cornerRadius: 22)
+                        .padding(.horizontal, 14)
+                        .padding(.top, 10)
                         .transition(.move(edge: .top).combined(with: .opacity))
                 }
             }
@@ -300,7 +356,7 @@ enum EditKind { case compress, liveStill, liveVideo, liveBoth }
 
 struct EditRequest {
     var items: [MediaItem]
-    var kind: EditKind?          // nil = Live Photo mode still has to be chosen in the dialog
+    var kind: EditKind?          // nil = Live Photo menu still has to be answered
 }
 
 struct EditOutcome {
@@ -887,97 +943,293 @@ struct PreviewRequest: Identifiable {
     let index: Int
 }
 
-// MARK: - Edit dialog (centered Liquid Glass card) + busy overlay
+// MARK: - Liquid Glass Live Photo & Edit Modal
 
-struct EditDialog: View {
-    let initialKind: EditKind?          // nil = Live Photo: the mode is chosen inside this dialog
+struct EditOptionsView: View {
+    let kind: EditKind
     let count: Int
-    let onStart: (EditKind, Bool) -> Void
+    let onStart: (_ keepDate: Bool, _ deleteOriginals: Bool) -> Void
     let onCancel: () -> Void
 
-    @State private var kind: EditKind
-    @State private var deleteOriginals = true      // default = delete originals
-
-    init(initialKind: EditKind?, count: Int,
-         onStart: @escaping (EditKind, Bool) -> Void, onCancel: @escaping () -> Void) {
-        self.initialKind = initialKind
-        self.count = count
-        self.onStart = onStart
-        self.onCancel = onCancel
-        _kind = State(initialValue: initialKind ?? .liveStill)
-    }
+    // Default option on Delete as requested
+    @State private var deleteOriginals = true
+    @State private var keepDate = true
 
     private var title: String {
         switch kind {
-        case .compress: return "Compress \(count) screenshot\(count == 1 ? "" : "s") to HEIC"
-        case .liveStill: return "Convert \(count) Live Photo\(count == 1 ? "" : "s") to pictures"
-        case .liveVideo: return "Save video of \(count) Live Photo\(count == 1 ? "" : "s")"
-        case .liveBoth: return "Save picture + video for \(count) Live Photo\(count == 1 ? "" : "s")"
+        case .compress: return "Compress \(count) Screenshot\(count == 1 ? "" : "s")"
+        case .liveStill: return "Convert \(count) Live Photo\(count == 1 ? "" : "s")"
+        case .liveVideo: return "Extract Video from \(count) Live Photo\(count == 1 ? "" : "s")"
+        case .liveBoth: return "Split \(count) Live Photo\(count == 1 ? "" : "s")"
+        }
+    }
+
+    private var subtitle: String {
+        switch kind {
+        case .compress: return "Re-encodes PNG screenshots to space-saving HEIC."
+        case .liveStill: return "Saves the crisp still frame as a standard HEIC photo."
+        case .liveVideo: return "Saves the embedded ~3s video clip separately."
+        case .liveBoth: return "Saves both the normal HEIC photo and video clip."
         }
     }
 
     private var note: String {
-        if !deleteOriginals { return "Originals stay untouched. Deleting them is what frees space." }
-        if kind == .liveVideo { return "Deleting the originals also removes their still pictures." }
-        return "Originals are deleted right after the new copies are saved. iOS asks you to confirm once."
+        if kind == .liveVideo && deleteOriginals {
+            return "Deleting the originals will remove their still pictures too."
+        }
+        return deleteOriginals
+            ? "Originals will be deleted after saving new copies. iOS will ask for confirmation."
+            : "Originals stay untouched. Deleting originals is required to free storage space."
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text(title).font(.headline)
+        ZStack {
+            Color.black.opacity(0.32)
+                .ignoresSafeArea()
+                .onTapGesture { onCancel() }
 
-            if initialKind == nil {
-                GlassEffectContainer(spacing: 8) {
-                    VStack(spacing: 8) {
-                        option(.liveStill, "Convert to normal picture", "photo")
-                        option(.liveVideo, "Only video", "video")
-                        option(.liveBoth, "Picture + video (separate)", "photo.on.rectangle")
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(title)
+                            .font(.title3.weight(.bold))
+                        Text(subtitle)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        onCancel()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 30, height: 30)
+                            .background(.ultraThinMaterial, in: Circle())
                     }
                 }
-            }
 
-            VStack(alignment: .leading, spacing: 6) {
-                Picker("Originals", selection: $deleteOriginals) {
-                    Text("Delete originals").tag(true)
-                    Text("Keep originals").tag(false)
-                }
-                .pickerStyle(.segmented)
-                Text(note).font(.footnote).foregroundStyle(.secondary)
-            }
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Original Files")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .textCase(.uppercase)
 
-            HStack(spacing: 12) {
-                Button("Cancel", role: .cancel) { onCancel() }
-                    .buttonStyle(.glass)
-                Spacer()
-                Button { onStart(kind, deleteOriginals) } label: {
-                    Text(deleteOriginals ? "Save & delete" : "Save copies").bold()
+                    HStack(spacing: 10) {
+                        glassOptionButton(
+                            title: "Delete Originals",
+                            subtitle: "Free space now",
+                            icon: "trash.fill",
+                            selected: deleteOriginals,
+                            accent: .red
+                        ) {
+                            withAnimation(.spring(duration: 0.25)) { deleteOriginals = true }
+                        }
+
+                        glassOptionButton(
+                            title: "Keep Originals",
+                            subtitle: "Save as copy",
+                            icon: "square.on.square",
+                            selected: !deleteOriginals,
+                            accent: .blue
+                        ) {
+                            withAnimation(.spring(duration: 0.25)) { deleteOriginals = false }
+                        }
+                    }
+
+                    Text(note)
+                        .font(.caption)
+                        .foregroundStyle(deleteOriginals ? .red.opacity(0.9) : .secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .buttonStyle(.glassProminent)
-                .tint(deleteOriginals ? .red : .accentColor)
+
+                Toggle(isOn: $keepDate) {
+                    Label("Preserve original date & location", systemImage: "calendar")
+                        .font(.subheadline)
+                }
+                .tint(.accentColor)
+
+                HStack(spacing: 12) {
+                    Button {
+                        onCancel()
+                    } label: {
+                        Text("Cancel")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 13)
+                            .liquidGlass(cornerRadius: 16)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        onStart(keepDate, deleteOriginals)
+                    } label: {
+                        Label(
+                            deleteOriginals ? "Save & Delete" : "Save Copies",
+                            systemImage: deleteOriginals ? "sparkles" : "checkmark"
+                        )
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 13)
+                        .background(
+                            LinearGradient(
+                                colors: deleteOriginals
+                                    ? [Color.red, Color.orange]
+                                    : [Color.accentColor, Color.blue],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        )
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.45), lineWidth: 0.8)
+                        }
+                        .shadow(color: (deleteOriginals ? Color.red : Color.accentColor).opacity(0.35), radius: 10, y: 4)
+                    }
+                    .buttonStyle(.plain)
+                }
             }
+            .padding(22)
+            .liquidGlass(cornerRadius: 28)
+            .padding(.horizontal, 18)
         }
-        .padding(20)
-        .frame(maxWidth: 360)
-        .glassEffect(.regular, in: .rect(cornerRadius: 28))
     }
 
-    private func option(_ k: EditKind, _ text: String, _ icon: String) -> some View {
-        Button { kind = k } label: {
-            HStack {
-                Image(systemName: icon).frame(width: 24)
-                Text(text)
-                Spacer()
-                if kind == k { Image(systemName: "checkmark.circle.fill") }
+    private func glassOptionButton(
+        title: String,
+        subtitle: String,
+        icon: String,
+        selected: Bool,
+        accent: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Image(systemName: icon)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(selected ? accent : .secondary)
+                    Spacer()
+                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(selected ? accent : .secondary.opacity(0.5))
+                }
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
             .padding(12)
-            .contentShape(Rectangle())
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(selected ? accent.opacity(0.14) : Color.primary.opacity(0.04))
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(selected ? accent.opacity(0.75) : Color.white.opacity(0.25), lineWidth: selected ? 1.5 : 0.8)
+            }
         }
         .buttonStyle(.plain)
-        .glassEffect(kind == k ? .regular.tint(Color.accentColor.opacity(0.35)).interactive()
-                               : .regular.interactive(),
-                     in: .rect(cornerRadius: 16))
     }
 }
+
+struct LiveEditorMenuModal: View {
+    let count: Int
+    let onSelect: (EditKind) -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.32)
+                .ignoresSafeArea()
+                .onTapGesture { onCancel() }
+
+            VStack(alignment: .leading, spacing: 16) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Label("Live Editor", systemImage: "livephoto")
+                            .font(.title3.weight(.bold))
+                        Text("\(count) Live Photo\(count == 1 ? "" : "s") selected")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button { onCancel() } label: {
+                        Image(systemName: "xmark")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 30, height: 30)
+                            .background(.ultraThinMaterial, in: Circle())
+                    }
+                }
+
+                VStack(spacing: 10) {
+                    menuRow(
+                        title: "Convert to Normal Picture",
+                        desc: "Keep current shot as space-saving HEIC",
+                        icon: "photo",
+                        tint: .blue
+                    ) { onSelect(.liveStill) }
+
+                    menuRow(
+                        title: "Extract Video Only",
+                        desc: "Save the embedded ~3s motion clip",
+                        icon: "video",
+                        tint: .purple
+                    ) { onSelect(.liveVideo) }
+
+                    menuRow(
+                        title: "Picture + Video (Separate)",
+                        desc: "Split into two standalone files",
+                        icon: "square.split.2x1",
+                        tint: .orange
+                    ) { onSelect(.liveBoth) }
+                }
+            }
+            .padding(22)
+            .liquidGlass(cornerRadius: 28)
+            .padding(.horizontal, 18)
+        }
+    }
+
+    private func menuRow(title: String, desc: String, icon: String, tint: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 14) {
+                Image(systemName: icon)
+                    .font(.headline)
+                    .foregroundStyle(tint)
+                    .frame(width: 38, height: 38)
+                    .background(tint.opacity(0.16), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Text(desc)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(12)
+            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.28), lineWidth: 0.8)
+            }
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - Edit dialogs + busy overlay
 
 struct EditActions: ViewModifier {
     @ObservedObject var model: LibraryModel
@@ -985,13 +1237,16 @@ struct EditActions: ViewModifier {
     @Binding var request: EditRequest?
     let onFinished: (Set<String>) -> Void
 
-    private func run(kind: EditKind, deleteOriginals: Bool) {
-        guard let req = request else { return }
+    private func run(keepDate: Bool, deleteOriginals: Bool) {
+        guard let req = request, let kind = req.kind else { return }
         request = nil
         Task {
-            // keepDate: true so the new copies stay in their original place in the library
-            let (msg, deleted) = await model.performEdit(kind: kind, items: req.items,
-                                                         keepDate: true, deleteOriginals: deleteOriginals)
+            let (msg, deleted) = await model.performEdit(
+                kind: kind,
+                items: req.items,
+                keepDate: keepDate,
+                deleteOriginals: deleteOriginals
+            )
             toaster.show(msg)
             onFinished(deleted)
         }
@@ -1001,29 +1256,46 @@ struct EditActions: ViewModifier {
         content
             .overlay {
                 if let req = request {
-                    ZStack {
-                        Color.black.opacity(0.35).ignoresSafeArea()
-                            .onTapGesture { request = nil }
-                        EditDialog(initialKind: req.kind, count: req.items.count,
-                                   onStart: { k, del in run(kind: k, deleteOriginals: del) },
-                                   onCancel: { request = nil })
-                            .padding(.horizontal, 24)
-                            .transition(.scale(scale: 0.92).combined(with: .opacity))
+                    Group {
+                        if let kind = req.kind {
+                            EditOptionsView(
+                                kind: kind,
+                                count: req.items.count,
+                                onStart: { keepDate, del in run(keepDate: keepDate, deleteOriginals: del) },
+                                onCancel: { withAnimation(.spring(duration: 0.25)) { request = nil } }
+                            )
+                        } else {
+                            LiveEditorMenuModal(
+                                count: req.items.count,
+                                onSelect: { kind in
+                                    withAnimation(.spring(duration: 0.25)) {
+                                        request?.kind = kind
+                                    }
+                                },
+                                onCancel: { withAnimation(.spring(duration: 0.25)) { request = nil } }
+                            )
+                        }
                     }
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 }
+            }
+            .animation(.spring(duration: 0.28), value: request != nil)
+            .animation(.spring(duration: 0.28), value: request?.kind)
+            .overlay {
                 if let t = model.busyText {
                     ZStack {
-                        Color.black.opacity(0.35).ignoresSafeArea()
-                        VStack(spacing: 10) {
+                        Color.black.opacity(0.38).ignoresSafeArea()
+                        VStack(spacing: 12) {
                             ProgressView()
-                            Text(t).font(.footnote)
+                                .controlSize(.large)
+                            Text(t)
+                                .font(.subheadline.weight(.semibold))
                         }
-                        .padding(22)
-                        .glassEffect(.regular, in: .rect(cornerRadius: 20))
+                        .padding(24)
+                        .liquidGlass(cornerRadius: 24)
                     }
                 }
             }
-            .animation(.spring(duration: 0.3), value: request != nil)
     }
 }
 
@@ -1051,7 +1323,9 @@ struct ContentView: View {
     @State private var showSettings = false
     @State private var editRequest: EditRequest?
     @State private var jobDebounce: Task<Void, Never>?
-    @State private var barsHidden = false
+
+    // Auto-hide top bar on scroll down, reveal on scroll up
+    @State private var hideTopChrome = false
 
     private var current: MediaFilter { pageID ?? .all }
 
@@ -1080,7 +1354,7 @@ struct ContentView: View {
     private func include(_ it: MediaItem, _ f: MediaFilter) -> Bool {
         switch f {
         case .all: return true
-        case .photos: return !it.isVideo && !it.isScreenshot && !it.isLive
+        case .photos: return it.isNormalPhoto
         case .videos: return it.isVideo
         case .screenshots: return it.isScreenshot
         case .live: return it.isLive
@@ -1130,37 +1404,45 @@ struct ContentView: View {
                         description: Text("Allow access in Settings › Privacy & Security › Photos.")
                     )
                 } else {
-                    VStack(spacing: 0) {
-                        if !barsHidden || selecting {
-                            chipBar
-                                .transition(.move(edge: .top).combined(with: .opacity))
-                        }
-                        if model.isLoading {
-                            VStack(spacing: 3) {
-                                ProgressView(value: model.progress)
-                                Text("Measuring new items… \(Int(model.progress * 100))%")
-                                    .font(.caption2).foregroundStyle(.secondary)
-                            }
-                            .padding(.horizontal).padding(.bottom, 4)
-                        } else if model.pendingCount > 0 {
-                            HStack {
-                                Text("\(model.pendingCount) new items")
-                                    .font(.footnote)
-                                Spacer()
-                                Button("Refresh") { Task { await model.refresh(.incremental) } }
-                                    .font(.footnote.weight(.semibold))
-                            }
-                            .padding(.horizontal).padding(.bottom, 6)
-                        }
+                    ZStack(alignment: .top) {
                         pager
+
+                        VStack(spacing: 6) {
+                            chipBar
+
+                            if model.isLoading {
+                                VStack(spacing: 3) {
+                                    ProgressView(value: model.progress)
+                                    Text("Measuring new items… \(Int(model.progress * 100))%")
+                                        .font(.caption2).foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 14).padding(.vertical, 8)
+                                .liquidGlass(cornerRadius: 16)
+                                .padding(.horizontal, 12)
+                            } else if model.pendingCount > 0 {
+                                HStack {
+                                    Text("\(model.pendingCount) new items")
+                                        .font(.footnote)
+                                    Spacer()
+                                    Button("Refresh") { Task { await model.refresh(.incremental) } }
+                                        .font(.footnote.weight(.semibold))
+                                }
+                                .padding(.horizontal, 14).padding(.vertical, 8)
+                                .liquidGlass(cornerRadius: 16)
+                                .padding(.horizontal, 12)
+                            }
+                        }
+                        .offset(y: hideTopChrome ? -110 : 0)
+                        .opacity(hideTopChrome ? 0 : 1)
+                        .allowsHitTesting(!hideTopChrome)
+                        .animation(.spring(duration: 0.3, bounce: 0.12), value: hideTopChrome)
                     }
-                    .animation(.snappy, value: barsHidden)
                 }
             }
             .navigationTitle("Photo Cleaner")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { toolbarContent }
-            .toolbarVisibility(barsHidden && !selecting ? .hidden : .visible, for: .navigationBar)
+            .toolbar(hideTopChrome ? .hidden : .visible, for: .navigationBar)
+            .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
             .safeAreaInset(edge: .bottom) { if selecting { selectionBar } }
             .task { await model.refresh(.launch(autoRefresh: refreshOnLaunch)) }
             .onChange(of: scenePhase) { _, phase in
@@ -1169,7 +1451,9 @@ struct ContentView: View {
                 }
             }
             .onChange(of: pageID) { _, new in
-                withAnimation(.snappy) { barsHidden = false }
+                withAnimation(.spring(duration: 0.28)) {
+                    hideTopChrome = false
+                }
                 // Only start analysis once you stay on the tab (not while swiping past it).
                 jobDebounce?.cancel()
                 if new == .blurry || new == .duplicates {
@@ -1201,29 +1485,44 @@ struct ContentView: View {
     private var chipBar: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
-                GlassEffectContainer(spacing: 8) {
-                    HStack(spacing: 8) {
-                        ForEach(MediaFilter.allCases) { f in
-                            Button {
-                                withAnimation { pageID = f }
-                            } label: {
-                                Text(f.rawValue)
-                                    .font(.subheadline.weight(.medium))
-                                    .padding(.horizontal, 14).padding(.vertical, 8)
-                                    .foregroundStyle(current == f ? Color.white : Color.primary)
-                                    .glassEffect(
-                                        current == f
-                                            ? .regular.tint(Color.accentColor).interactive()
-                                            : .regular.interactive(),
-                                        in: Capsule()
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                            .id("chip-\(f.rawValue)")
+                HStack(spacing: 8) {
+                    ForEach(MediaFilter.allCases) { f in
+                        Button {
+                            withAnimation(.spring(duration: 0.28)) { pageID = f }
+                        } label: {
+                            Text(f.rawValue)
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.horizontal, 14).padding(.vertical, 8)
+                                .background {
+                                    if current == f {
+                                        Capsule()
+                                            .fill(
+                                                LinearGradient(
+                                                    colors: [Color.accentColor, Color.accentColor.opacity(0.75)],
+                                                    startPoint: .topLeading,
+                                                    endPoint: .bottomTrailing
+                                                )
+                                            )
+                                    } else {
+                                        Capsule()
+                                            .fill(.ultraThinMaterial)
+                                    }
+                                }
+                                .overlay {
+                                    Capsule()
+                                        .strokeBorder(
+                                            Color.white.opacity(current == f ? 0.55 : 0.35),
+                                            lineWidth: 0.8
+                                        )
+                                }
+                                .foregroundStyle(current == f ? Color.white : Color.primary)
+                                .shadow(color: Color.black.opacity(0.08), radius: 6, y: 2)
                         }
+                        .buttonStyle(.plain)
+                        .id("chip-\(f.rawValue)")
                     }
-                    .padding(.horizontal).padding(.vertical, 8)
                 }
+                .padding(.horizontal, 12).padding(.vertical, 8)
             }
             .onChange(of: pageID) { _, new in
                 if let new { withAnimation { proxy.scrollTo("chip-\(new.rawValue)", anchor: .center) } }
@@ -1242,16 +1541,21 @@ struct ContentView: View {
                         selecting: $selecting,
                         selection: $selection,
                         dragSelecting: $dragSelecting,
+                        topInset: hideTopChrome ? 8 : 54,
+                        onScrollDirection: { isScrollingDown in
+                            if hideTopChrome != isScrollingDown {
+                                withAnimation(.spring(duration: 0.28)) {
+                                    hideTopChrome = isScrollingDown
+                                }
+                            }
+                        },
                         onOpen: { item, list in
                             if let i = list.firstIndex(of: item) {
                                 preview = PreviewRequest(list: list, index: i)
                             }
                         },
                         onRefresh: { await model.refresh(.incremental) },
-                        onAutoSelectDuplicates: autoSelectDuplicates,
-                        onBarsHidden: { hide in
-                            if !selecting && barsHidden != hide { barsHidden = hide }
-                        }
+                        onAutoSelectDuplicates: autoSelectDuplicates
                     )
                     .containerRelativeFrame(.horizontal)
                     .id(f)
@@ -1261,8 +1565,7 @@ struct ContentView: View {
         }
         .scrollTargetBehavior(.paging)
         .scrollPosition(id: $pageID)
-        // While selecting, page swiping is off so a sideways drag can select tiles (use the chips to switch pages).
-        .scrollDisabled(dragSelecting || selecting)
+        .scrollDisabled(dragSelecting)
     }
 
     // MARK: Toolbar / selection bar
@@ -1283,13 +1586,17 @@ struct ContentView: View {
             } label: {
                 Label("\(sortKey.rawValue) \(descending ? "↓" : "↑")",
                       systemImage: "arrow.up.arrow.down.circle")
+                    .font(.subheadline.weight(.medium))
             }
         }
         ToolbarItemGroup(placement: .topBarTrailing) {
-            Button(selecting ? "Cancel" : "Select") {
-                selecting.toggle()
-                if !selecting { selection.removeAll() }
+            Button(selecting ? "Done" : "Select") {
+                withAnimation(.spring(duration: 0.25)) {
+                    selecting.toggle()
+                    if !selecting { selection.removeAll() }
+                }
             }
+            .fontWeight(.semibold)
             Button { showSettings = true } label: { Image(systemName: "gearshape") }
         }
     }
@@ -1309,39 +1616,101 @@ struct ContentView: View {
         return (shots, lives)
     }
 
+    /// Liquid Glass bottom selection bar with center-aligned Live Editor / Compress action
     private var selectionBar: some View {
         let k = kinds()
-        return HStack(spacing: 14) {
-            Button("Select all") {
-                selection = Set(sections(for: current).flatMap(\.items).map(\.id))
+        return ZStack {
+            HStack {
+                Button {
+                    let allIDs = Set(sections(for: current).flatMap(\.items).map(\.id))
+                    if selection.count == allIDs.count && !allIDs.isEmpty {
+                        selection.removeAll()
+                    } else {
+                        selection = allIDs
+                    }
+                } label: {
+                    Text(selection.isEmpty ? "Select All" : "All")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color.primary.opacity(0.06), in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                Button(role: .destructive) {
+                    deleteSelected()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "trash.fill")
+                        Text(selection.isEmpty ? "Delete" : "\(selection.count) · \(formatBytes(selectedBytes))")
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(selection.isEmpty ? AnyShapeStyle(.secondary) : AnyShapeStyle(.white))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(
+                        selection.isEmpty ? Color.primary.opacity(0.06) : Color.red.opacity(0.88),
+                        in: Capsule()
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(selection.isEmpty)
             }
-            .lineLimit(1)
-            Spacer()
-            if k.shots > 0 {
-                Button { startCompress() } label: {
-                    Label("Compress", systemImage: "arrow.down.right.and.arrow.up.left")
-                        .font(.body.weight(.semibold)).lineLimit(1)
+
+            // Center action: Live Editor or Compress right in the middle
+            HStack(spacing: 8) {
+                if k.lives > 0 {
+                    Button { startLive() } label: {
+                        Label("Live Editor", systemImage: "livephoto")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 15)
+                            .padding(.vertical, 9)
+                            .background(
+                                LinearGradient(
+                                    colors: [Color.accentColor, Color.blue],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                in: Capsule()
+                            )
+                            .overlay {
+                                Capsule().strokeBorder(Color.white.opacity(0.45), lineWidth: 0.8)
+                            }
+                            .shadow(color: Color.accentColor.opacity(0.35), radius: 8, y: 3)
+                    }
+                    .buttonStyle(.plain)
+                } else if k.shots > 0 {
+                    Button { startCompress() } label: {
+                        Label("Compress", systemImage: "arrow.down.right.and.arrow.up.left")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 15)
+                            .padding(.vertical, 9)
+                            .background(
+                                LinearGradient(
+                                    colors: [Color.accentColor, Color.blue],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                in: Capsule()
+                            )
+                            .overlay {
+                                Capsule().strokeBorder(Color.white.opacity(0.45), lineWidth: 0.8)
+                            }
+                            .shadow(color: Color.accentColor.opacity(0.35), radius: 8, y: 3)
+                    }
+                    .buttonStyle(.plain)
                 }
             }
-            if k.lives > 0 {
-                Button { startLive() } label: {
-                    Label("Live Editor", systemImage: "livephoto")
-                        .font(.body.weight(.semibold)).lineLimit(1)
-                }
-            }
-            Button(role: .destructive) {
-                deleteSelected()
-            } label: {
-                Label("\(selection.count) · \(formatBytes(selectedBytes))", systemImage: "trash")
-                    .font(.body.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.7)
-            }
-            .buttonStyle(.glassProminent)
-            .tint(.red)
-            .disabled(selection.isEmpty)
         }
-        .padding(.horizontal, 16).padding(.vertical, 10)
-        .glassEffect(.regular, in: .rect(cornerRadius: 28))
-        .padding(.horizontal, 12).padding(.bottom, 6)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .liquidGlass(cornerRadius: 26)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 4)
     }
 
     private func selectedItems() -> [MediaItem] {
@@ -1378,12 +1747,115 @@ struct ContentView: View {
     }
 }
 
+// MARK: - Interactive Liquid Glass Fast Scroller
+
+struct FastScroller: View {
+    let itemCount: Int
+    let scrollFraction: CGFloat
+    let currentLabel: String
+    let onScrub: (CGFloat) -> Void
+
+    @State private var isTouching = false
+    @State private var dragFraction: CGFloat = 0
+
+    var body: some View {
+        GeometryReader { geo in
+            let height = max(geo.size.height - 36, 1)
+            let activeFraction = isTouching ? dragFraction : min(max(scrollFraction, 0), 1)
+            let yPos = 18 + activeFraction * height
+            let touchWidth: CGFloat = isTouching ? 44 : 26
+
+            ZStack(alignment: .trailing) {
+                // Track indicator when touching
+                if isTouching {
+                    Capsule()
+                        .fill(.ultraThinMaterial)
+                        .frame(width: 10, height: height)
+                        .overlay {
+                            Capsule().strokeBorder(Color.white.opacity(0.45), lineWidth: 0.7)
+                        }
+                        .position(x: geo.size.width - 14, y: 18 + height / 2)
+                        .transition(.opacity)
+                }
+
+                // Floating date/size bubble when scrubbing
+                if isTouching && !currentLabel.isEmpty {
+                    Text(currentLabel)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .liquidGlass(cornerRadius: 16)
+                        .position(x: geo.size.width - 96, y: yPos)
+                        .transition(.scale(scale: 0.85).combined(with: .opacity))
+                }
+
+                // Thumb handle: grows significantly larger when touched
+                Capsule()
+                    .fill(.regularMaterial)
+                    .frame(width: isTouching ? 18 : 7, height: isTouching ? 58 : 36)
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(
+                                Color.white.opacity(isTouching ? 0.85 : 0.5),
+                                lineWidth: isTouching ? 1.2 : 0.7
+                            )
+                    }
+                    .overlay {
+                        if isTouching {
+                            VStack(spacing: 3) {
+                                Capsule().fill(Color.primary.opacity(0.55)).frame(width: 8, height: 1.5)
+                                Capsule().fill(Color.primary.opacity(0.55)).frame(width: 8, height: 1.5)
+                                Capsule().fill(Color.primary.opacity(0.55)).frame(width: 8, height: 1.5)
+                            }
+                        }
+                    }
+                    .shadow(color: Color.black.opacity(isTouching ? 0.25 : 0.12), radius: isTouching ? 10 : 4, y: 2)
+                    .position(x: geo.size.width - (isTouching ? 14 : 8), y: yPos)
+
+                // Dedicated narrow right-edge touch target so center/left vertical scrolling is never intercepted
+                Color.clear
+                    .frame(width: touchWidth, height: geo.size.height)
+                    .contentShape(Rectangle())
+                    .position(x: geo.size.width - touchWidth / 2, y: geo.size.height / 2)
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { val in
+                                if !isTouching {
+                                    withAnimation(.spring(duration: 0.22, bounce: 0.25)) {
+                                        isTouching = true
+                                    }
+                                }
+                                let raw = (val.location.y - 18) / height
+                                let clamped = min(max(raw, 0), 1)
+                                dragFraction = clamped
+                                onScrub(clamped)
+                            }
+                            .onEnded { _ in
+                                withAnimation(.spring(duration: 0.28)) {
+                                    isTouching = false
+                                }
+                            }
+                    )
+            }
+        }
+        .padding(.vertical, 8)
+    }
+}
+
 // MARK: - One swipeable page (grid)
 
 struct FramePref: PreferenceKey {
     static var defaultValue: [String: CGRect] = [:]
     static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
         value.merge(nextValue()) { $1 }
+    }
+}
+
+struct ScrollOffsetPref: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
     }
 }
 
@@ -1396,23 +1868,19 @@ struct GridPage: View {
     @Binding var selecting: Bool
     @Binding var selection: Set<String>
     @Binding var dragSelecting: Bool
+    let topInset: CGFloat
+    let onScrollDirection: (Bool) -> Void
     let onOpen: (MediaItem, [MediaItem]) -> Void
     let onRefresh: () async -> Void
     let onAutoSelectDuplicates: () -> Void
-    let onBarsHidden: (Bool) -> Void
 
     @State private var store = FrameStore()
     @State private var dragAdds: Bool?
-    @State private var swipeRejected = false
-
-    // scroll direction tracking (hide / show top bars)
-    @State private var lastY: CGFloat = 0
-    @State private var accum: CGFloat = 0
-
-    // custom scrubber (big scroll bar)
-    @State private var fraction = 0.0
-    @State private var scrubbing = false
-    @State private var scrubIndex = 0
+    @State private var prevOffsetY: CGFloat = 0
+    @State private var contentHeight: CGFloat = 1
+    @State private var viewportHeight: CGFloat = 1
+    @State private var scrollFraction: CGFloat = 0
+    @State private var scrubTargetID: String?
 
     private let columns = [GridItem(.adaptive(minimum: 110), spacing: 2)]
 
@@ -1424,159 +1892,147 @@ struct GridPage: View {
         return "\(all.count) items · \(formatBytes(bytes))\(SizeMode.countICloud ? " incl. iCloud" : " on this iPhone")"
     }
 
+    private var currentScrubLabel: String {
+        let all = flat
+        guard !all.isEmpty else { return "" }
+        let idx = min(max(Int(scrollFraction * CGFloat(all.count - 1)), 0), all.count - 1)
+        let it = all[idx]
+        if it.date != .distantPast {
+            return it.date.formatted(.dateTime.month(.abbreviated).year())
+        }
+        return formatBytes(it.size)
+    }
+
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                VStack(spacing: 0) {
-                    Text(summary)
-                        .font(.footnote).foregroundStyle(.secondary)
-                        .padding(.bottom, 6)
-
-                    if filter == .blurry || filter == .duplicates { analysisBanner }
-                    if filter == .duplicates && !model.dupGroups.isEmpty {
-                        Button {
-                            onAutoSelectDuplicates()
-                        } label: {
-                            Label("Auto-select extras (keeps the largest of each group)",
-                                  systemImage: "checkmark.circle")
-                                .font(.footnote.weight(.semibold))
-                        }
-                        .buttonStyle(.glass)
-                        .padding(.bottom, 8)
-                    }
-
-                    if flat.isEmpty {
-                        emptyState.padding(.top, 60)
-                    } else {
-                        LazyVGrid(columns: columns, spacing: 2) {
-                            ForEach(sections) { sec in
-                                Section {
-                                    ForEach(sec.items) { item in
-                                        cell(item)
+        GeometryReader { outerGeo in
+            ScrollViewReader { scrollProxy in
+                ZStack(alignment: .trailing) {
+                    ScrollView(showsIndicators: false) {
+                        VStack(spacing: 0) {
+                            Color.clear
+                                .frame(height: topInset)
+                                .background(
+                                    GeometryReader { geo in
+                                        Color.clear.preference(
+                                            key: ScrollOffsetPref.self,
+                                            value: geo.frame(in: .named("scroll")).minY
+                                        )
                                     }
-                                } header: {
-                                    if let t = sec.title {
-                                        Text(t)
-                                            .font(.footnote.weight(.semibold))
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                            .padding(.horizontal, 8).padding(.vertical, 6)
-                                            .background(.ultraThinMaterial)
+                                )
+
+                            Text(summary)
+                                .font(.footnote).foregroundStyle(.secondary)
+                                .padding(.bottom, 6)
+
+                            if filter == .blurry || filter == .duplicates { analysisBanner }
+                            if filter == .duplicates && !model.dupGroups.isEmpty {
+                                Button {
+                                    onAutoSelectDuplicates()
+                                } label: {
+                                    Label("Auto-select extras (keeps the largest of each group)",
+                                          systemImage: "checkmark.circle")
+                                        .font(.footnote.weight(.semibold))
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .liquidGlass(cornerRadius: 14)
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.bottom, 8)
+                            }
+
+                            if flat.isEmpty {
+                                emptyState.padding(.top, 60)
+                            } else {
+                                LazyVGrid(columns: columns, spacing: 2) {
+                                    ForEach(sections) { sec in
+                                        Section {
+                                            ForEach(sec.items) { item in
+                                                cell(item)
+                                                    .id(item.id)
+                                            }
+                                        } header: {
+                                            if let t = sec.title {
+                                                Text(t)
+                                                    .font(.footnote.weight(.semibold))
+                                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                                    .padding(.horizontal, 10).padding(.vertical, 7)
+                                                    .background(.ultraThinMaterial)
+                                            }
+                                        }
                                     }
                                 }
+                                .coordinateSpace(name: "grid")
+                                .onPreferenceChange(FramePref.self) { store.frames = $0 }
+                                // Long-press then drag to swipe-select multiple items without blocking vertical scroll
+                                .simultaneousGesture(
+                                    LongPressGesture(minimumDuration: 0.25)
+                                        .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named("grid")))
+                                        .onChanged { value in
+                                            if case .second(true, let drag) = value {
+                                                if !selecting { selecting = true }
+                                                dragSelecting = true
+                                                if let p = drag?.location { applyDrag(at: p) }
+                                            }
+                                        }
+                                        .onEnded { _ in
+                                            dragSelecting = false
+                                            dragAdds = nil
+                                        }
+                                )
                             }
                         }
-                        .coordinateSpace(name: "grid")
-                        .onPreferenceChange(FramePref.self) { store.frames = $0 }
-                        // Long-press, then drag across tiles to select many at once.
-                        .simultaneousGesture(
-                            LongPressGesture(minimumDuration: 0.3)
-                                .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named("grid")))
-                                .onChanged { value in
-                                    if case .second(true, let drag) = value {
-                                        if !selecting { selecting = true }
-                                        dragSelecting = true
-                                        if let p = drag?.location { applyDrag(at: p) }
+                        .background(
+                            GeometryReader { contentGeo in
+                                Color.clear
+                                    .onAppear { contentHeight = max(contentGeo.size.height, 1) }
+                                    .onChange(of: contentGeo.size.height) { _, h in
+                                        contentHeight = max(h, 1)
                                     }
-                                }
-                                .onEnded { _ in
-                                    dragSelecting = false
-                                    dragAdds = nil
-                                }
+                            }
                         )
-                        // In select mode: swipe sideways across tiles to select (vertical drag still scrolls).
-                        .simultaneousGesture(swipeSelect)
                     }
-                }
-            }
-            .scrollIndicators(.hidden)
-            .scrollDisabled(dragSelecting)
-            .refreshable { await onRefresh() }
-            // Hide / show the top bars depending on scroll direction.
-            .onScrollGeometryChange(for: CGFloat.self) {
-                $0.contentOffset.y + $0.contentInsets.top
-            } action: { _, y in
-                let d = y - lastY
-                lastY = y
-                if y <= 4 { onBarsHidden(false); accum = 0; return }
-                if (d > 0) != (accum > 0) { accum = 0 }
-                accum += d
-                if accum > 40 { onBarsHidden(true) }
-                else if accum < -40 { onBarsHidden(false) }
-            }
-            // Scrubber position follows the scroll position.
-            .onScrollGeometryChange(for: Double.self) { g in
-                let range = g.contentSize.height + g.contentInsets.top + g.contentInsets.bottom - g.containerSize.height
-                return range > 0 ? Double((g.contentOffset.y + g.contentInsets.top) / range) : 0
-            } action: { _, f in
-                if !scrubbing { fraction = min(max(f, 0), 1) }
-            }
-            .overlay { if flat.count > 40 { scrubber(proxy) } }
-        }
-    }
-
-    // MARK: Swipe-to-select
-
-    private var swipeSelect: some Gesture {
-        DragGesture(minimumDistance: 10, coordinateSpace: .named("grid"))
-            .onChanged { v in
-                guard selecting, !swipeRejected else { return }
-                if !dragSelecting {
-                    if abs(v.translation.width) > abs(v.translation.height) {
-                        dragSelecting = true
-                        applyDrag(at: v.startLocation)
-                    } else {
-                        swipeRejected = true      // vertical = normal scrolling
-                        return
-                    }
-                }
-                applyDrag(at: v.location)
-            }
-            .onEnded { _ in
-                dragSelecting = false
-                dragAdds = nil
-                swipeRejected = false
-            }
-    }
-
-    // MARK: Big scroll bar
-
-    private func scrubber(_ proxy: ScrollViewProxy) -> some View {
-        GeometryReader { geo in
-            let h = geo.size.height
-            let hh: CGFloat = 44
-            ZStack(alignment: .topTrailing) {
-                if scrubbing {
-                    Text("\(scrubIndex + 1) / \(flat.count)")
-                        .font(.footnote.weight(.semibold))
-                        .padding(.horizontal, 12).padding(.vertical, 8)
-                        .glassEffect(.regular, in: Capsule())
-                        .offset(x: -44, y: (h - hh) * fraction + 6)
-                }
-                Capsule()
-                    .fill(Color.gray.opacity(scrubbing ? 0.9 : 0.55))
-                    .frame(width: scrubbing ? 16 : 5, height: hh)
-                    .animation(.snappy(duration: 0.2), value: scrubbing)
-                    .frame(width: 32, height: hh, alignment: .trailing)    // 32 pt touch area
-                    .contentShape(Rectangle())
-                    .padding(.trailing, 2)
-                    .offset(y: (h - hh) * fraction)
-                    .gesture(
-                        DragGesture(minimumDistance: 0, coordinateSpace: .named("scrub"))
-                            .onChanged { v in
-                                scrubbing = true
-                                let f = min(max((v.location.y - hh / 2) / max(h - hh, 1), 0), 1)
-                                fraction = f
-                                let items = flat
-                                guard !items.isEmpty else { return }
-                                scrubIndex = Int(f * Double(items.count - 1))
-                                proxy.scrollTo(items[scrubIndex].id, anchor: .top)
+                    .coordinateSpace(name: "scroll")
+                    .onPreferenceChange(ScrollOffsetPref.self) { minY in
+                        let delta = minY - prevOffsetY
+                        if abs(delta) > 8 {
+                            if minY < -20 && delta < 0 {
+                                onScrollDirection(true)
+                            } else if delta > 4 || minY >= -10 {
+                                onScrollDirection(false)
                             }
-                            .onEnded { _ in scrubbing = false }
-                    )
+                            prevOffsetY = minY
+                        }
+                        let maxScroll = max(contentHeight - viewportHeight, 1)
+                        scrollFraction = min(max(-minY / maxScroll, 0), 1)
+                    }
+                    .scrollDisabled(dragSelecting)
+                    .refreshable { await onRefresh() }
+
+                    // Custom enlarged right-side touch scrollbar
+                    if flat.count > 24 {
+                        FastScroller(
+                            itemCount: flat.count,
+                            scrollFraction: scrollFraction,
+                            currentLabel: currentScrubLabel
+                        ) { fraction in
+                            scrollFraction = fraction
+                            let all = flat
+                            guard !all.isEmpty else { return }
+                            let idx = min(max(Int(fraction * CGFloat(all.count - 1)), 0), all.count - 1)
+                            let targetID = all[idx].id
+                            if targetID != scrubTargetID {
+                                scrubTargetID = targetID
+                                scrollProxy.scrollTo(targetID, anchor: .top)
+                            }
+                        }
+                        .padding(.top, topInset)
+                        .padding(.bottom, selecting ? 72 : 8)
+                    }
+                }
+                .onAppear { viewportHeight = max(outerGeo.size.height, 1) }
+                .onChange(of: outerGeo.size.height) { _, h in viewportHeight = max(h, 1) }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
         }
-        .coordinateSpace(name: "scrub")
     }
 
     private var banner: (running: Bool, done: Int, total: Int) {
@@ -1611,7 +2067,7 @@ struct GridPage: View {
     @ViewBuilder
     private var analysisBanner: some View {
         if banner.running {
-            VStack(spacing: 3) {
+            VStack(spacing: 4) {
                 ProgressView(value: Double(banner.done), total: Double(max(banner.total, 1)))
                 HStack {
                     Text("Analyzing newest first… \(banner.done)/\(banner.total)")
@@ -1621,7 +2077,9 @@ struct GridPage: View {
                         .font(.caption2.weight(.semibold))
                 }
             }
-            .padding(.horizontal).padding(.bottom, 8)
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .liquidGlass(cornerRadius: 14)
+            .padding(.horizontal, 12).padding(.bottom, 8)
         }
     }
 
@@ -1654,7 +2112,6 @@ struct Cell: View {
             .overlay(Thumbnail(asset: item.asset))
             .clipped()
             .overlay(alignment: .bottomLeading) {
-                // Material (not glass) here: hundreds of glass views in a grid would hurt scrolling.
                 HStack(spacing: 3) {
                     if item.local < item.total {
                         Image(systemName: "icloud").font(.system(size: 9))
@@ -1662,20 +2119,22 @@ struct Cell: View {
                     Text(item.size == 0 && item.total > 0 ? "iCloud" : formatBytes(item.size))
                         .font(.caption2.bold())
                 }
-                .padding(.horizontal, 5).padding(.vertical, 2)
-                .foregroundStyle(.white)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 6))
-                .environment(\.colorScheme, .dark)
+                .padding(.horizontal, 6).padding(.vertical, 2.5)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.35), lineWidth: 0.6)
+                }
+                .foregroundStyle(.primary)
                 .padding(4)
             }
             .overlay(alignment: .topLeading) {
                 if item.isLive {
                     Text("LIVE")
                         .font(.system(size: 9, weight: .bold))
-                        .padding(.horizontal, 4).padding(.vertical, 2)
-                        .background(Color.yellow)
+                        .padding(.horizontal, 5).padding(.vertical, 2)
+                        .background(Color.yellow.opacity(0.92), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                         .foregroundStyle(.black)
-                        .clipShape(RoundedRectangle(cornerRadius: 3))
                         .padding(4)
                 }
             }
@@ -1692,9 +2151,10 @@ struct Cell: View {
                 if item.isVideo {
                     let s = Int(item.asset.duration)
                     Text(String(format: "%d:%02d", s / 60, s % 60))
-                        .font(.caption2)
-                        .foregroundStyle(.white)
-                        .shadow(radius: 2)
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 5).padding(.vertical, 2)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .foregroundStyle(.primary)
                         .padding(4)
                 }
             }
@@ -1707,16 +2167,24 @@ struct Cell: View {
                         .padding(4)
                 }
             }
-            .overlay { if selected { Color.accentColor.opacity(0.25) } }
+            .overlay {
+                if selected {
+                    Color.accentColor.opacity(0.28)
+                        .overlay {
+                            Rectangle()
+                                .strokeBorder(Color.accentColor, lineWidth: 2)
+                        }
+                }
+            }
             .contentShape(Rectangle())
     }
 }
 
+/// High-sharpness grid thumbnail loader (requests highQualityFormat on crisp 360px target)
 struct Thumbnail: View {
     let asset: PHAsset
     @State private var image: UIImage?
     @State private var requestID: PHImageRequestID?
-    @Environment(\.displayScale) private var displayScale
 
     var body: some View {
         ZStack {
@@ -1727,13 +2195,12 @@ struct Thumbnail: View {
         .onAppear {
             guard image == nil else { return }
             let opts = PHImageRequestOptions()
-            opts.deliveryMode = .opportunistic
-            opts.resizeMode = .exact                 // sharp thumbnails (was .fast)
+            opts.deliveryMode = .highQualityFormat
+            opts.resizeMode = .exact
             opts.isNetworkAccessAllowed = false
-            let px = 130 * displayScale               // points -> real pixels
             requestID = PHImageManager.default().requestImage(
                 for: asset,
-                targetSize: CGSize(width: px, height: px),
+                targetSize: CGSize(width: 360, height: 360),
                 contentMode: .aspectFill,
                 options: opts
             ) { img, _ in
@@ -1855,15 +2322,16 @@ struct PreviewView: View {
             }
         }
         .foregroundStyle(.white)
-        .padding(.horizontal, 16).padding(.vertical, 8)
-        .glassEffect(.regular, in: Capsule())
+        .padding(.horizontal, 16).padding(.vertical, 10)
+        .liquidGlass(cornerRadius: 20)
         .padding(.horizontal, 12)
+        .padding(.top, 6)
     }
 
     private var bottomPanel: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 12) {
             if let item = current {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text("Size: \(formatBytes(item.size))")
                         .font(.headline)
                     if item.total > item.local {
@@ -1876,44 +2344,43 @@ struct PreviewView: View {
                     }
                     if item.isLive {
                         Text("Why so big? A Live Photo = the still photo + a ~3 s video with sound.")
-                            .font(.caption2).foregroundStyle(.white.opacity(0.7))
+                            .font(.caption2).foregroundStyle(.white.opacity(0.75))
                             .padding(.top, 2)
                     }
                 }
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            GlassEffectContainer(spacing: 10) {
+            ZStack {
                 HStack {
-                    actionButton("Close", "xmark", .white.opacity(0.18)) { dismiss() }
+                    actionButton("Close", "xmark", .clear) { dismiss() }
                     Spacer()
-                    if let item = current, item.isScreenshot {
-                        actionButton("Compress", "arrow.down.right.and.arrow.up.left", .blue.opacity(0.8)) {
-                            editRequest = EditRequest(items: [item], kind: .compress)
-                        }
-                        Spacer()
-                    } else if let item = current, item.isLive {
-                        actionButton("Live Editor", "livephoto", .blue.opacity(0.8)) {
-                            editRequest = EditRequest(items: [item], kind: nil)
-                        }
-                        Spacer()
+                    actionButton("Delete", "trash", .red) { deleteCurrent() }
+                }
+                if let item = current, item.isScreenshot {
+                    actionButton("Compress", "arrow.down.right.and.arrow.up.left", .blue) {
+                        editRequest = EditRequest(items: [item], kind: .compress)
                     }
-                    actionButton("Delete", "trash", .red.opacity(0.85)) { deleteCurrent() }
+                } else if let item = current, item.isLive {
+                    actionButton("Live Editor", "livephoto", .blue) {
+                        editRequest = EditRequest(items: [item], kind: nil)
+                    }
                 }
             }
         }
         .padding(16)
-        .glassEffect(.regular, in: .rect(cornerRadius: 28))
-        .padding(.horizontal, 10).padding(.bottom, 4)
+        .liquidGlass(cornerRadius: 26)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 6)
     }
 
-    private func actionButton(_ title: String, _ icon: String, _ bg: Color, _ action: @escaping () -> Void) -> some View {
+    private func actionButton(_ title: String, _ icon: String, _ tint: Color, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(title, systemImage: icon)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.white)
-                .padding(.horizontal, 16).padding(.vertical, 10)
-                .glassEffect(.regular.tint(bg).interactive(), in: Capsule())
+                .padding(.horizontal, 15).padding(.vertical, 10)
+                .liquidGlass(cornerRadius: 20, tint: tint)
         }
         .buttonStyle(.plain)
     }
@@ -2009,7 +2476,6 @@ struct StillView: View {
     @State private var image: UIImage?
     @State private var missing = false
     @State private var loadedHi = false
-    @State private var degraded = false
 
     var body: some View {
         ZStack {
@@ -2023,32 +2489,18 @@ struct StillView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .overlay(alignment: .top) {
-            if degraded && !SizeMode.allowDownloads {
-                Text("Low-quality preview · original is in iCloud")
-                    .font(.caption)
-                    .padding(.horizontal, 12).padding(.vertical, 6)
-                    .glassEffect(.regular, in: Capsule())
-                    .padding(.top, 56)
-            }
-        }
         .onAppear {
             let opts = PHImageRequestOptions()
-            opts.deliveryMode = .opportunistic
+            opts.deliveryMode = .highQualityFormat
             opts.isNetworkAccessAllowed = SizeMode.allowDownloads
             PHImageManager.default().requestImage(
                 for: asset,
-                targetSize: CGSize(width: 1600, height: 1600),
+                targetSize: CGSize(width: 2400, height: 2400),
                 contentMode: .aspectFit,
                 options: opts
-            ) { img, info in
-                let deg = (info?[PHImageResultIsDegradedKey] as? Bool) == true
+            ) { img, _ in
                 DispatchQueue.main.async {
-                    if let img {
-                        if !loadedHi { image = img; degraded = deg }
-                    } else if image == nil {
-                        missing = true
-                    }
+                    if let img { if !loadedHi { image = img } } else if image == nil { missing = true }
                 }
             }
         }
@@ -2066,7 +2518,7 @@ struct StillView: View {
                 options: opts
             ) { img, _ in
                 DispatchQueue.main.async {
-                    if let img { image = img; degraded = false } else { loadedHi = false }
+                    if let img { image = img } else { loadedHi = false }
                 }
             }
         }
@@ -2147,7 +2599,7 @@ struct LivePhotoPlayer: UIViewRepresentable {
         opts.isNetworkAccessAllowed = SizeMode.allowDownloads
         PHImageManager.default().requestLivePhoto(
             for: asset,
-            targetSize: CGSize(width: 1400, height: 1400),
+            targetSize: CGSize(width: 1600, height: 1600),
             contentMode: .aspectFit,
             options: opts
         ) { photo, info in
