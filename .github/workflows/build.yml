@@ -1,27 +1,44 @@
 name: Build IPA
+
 on:
   workflow_dispatch:
   push:
     branches: [main]
+
 jobs:
   build:
     runs-on: macos-15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - name: Install XcodeGen
-        run: brew install xcodegen
+
+      - name: Ensure XcodeGen is installed
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+
       - name: Generate Xcode project
         run: xcodegen generate
+
       - name: Build (unsigned)
         run: |
-          xcodebuild -project PhotoCleaner.xcodeproj -scheme PhotoCleaner \
-            -configuration Release -sdk iphoneos -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+          xcodebuild -project PhotoCleaner.xcodeproj \
+            -scheme PhotoCleaner \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
       - name: Package IPA
         run: |
-          mkdir Payload
+          mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/PhotoCleaner.app Payload/
           zip -r PhotoCleaner.ipa Payload
+
       - uses: actions/upload-artifact@v4
         with:
           name: PhotoCleaner-ipa
