@@ -166,10 +166,15 @@ enum Analyzer {
     static func run(_ batch: [PHAsset]) -> [(String, Float, String)?] {
         var out = [(String, Float, String)?](repeating: nil, count: batch.count)
         let lock = NSLock()
-        DispatchQueue.concurrentPerform(iterations: batch.count) { i in
-            autoreleasepool {
-                let r = analyze(batch[i])
-                lock.lock(); out[i] = r; lock.unlock()
+        let workers = 3
+        DispatchQueue.concurrentPerform(iterations: workers) { w in
+            var i = w
+            while i < batch.count {
+                autoreleasepool {
+                    let r = analyze(batch[i])
+                    lock.lock(); out[i] = r; lock.unlock()
+                }
+                i += workers
             }
         }
         return out
@@ -322,18 +327,28 @@ enum TasteAnalyzer {
     static let utilWords = ["document", "receipt", "paper", "whiteboard", "blackboard", "menu", "handwriting"]
 
     static func run(_ batch: [PHAsset]) -> [TasteResult] {
+        // Two workers, each re-using its own Vision requests (creating a request per photo reloads the
+        // model every time and exhausts memory).
+        let workers = 2
         var out = [TasteResult?](repeating: nil, count: batch.count)
         let lock = NSLock()
-        DispatchQueue.concurrentPerform(iterations: batch.count) { i in
-            autoreleasepool {
-                let r = analyze(batch[i])
-                lock.lock(); out[i] = r; lock.unlock()
+        DispatchQueue.concurrentPerform(iterations: workers) { w in
+            let cls = VNClassifyImageRequest()
+            var aesReq: VNRequest?
+            if #available(iOS 18.0, *) { aesReq = VNCalculateImageAestheticsScoresRequest() }
+            var i = w
+            while i < batch.count {
+                autoreleasepool {
+                    let r = analyze(batch[i], cls: cls, aes: aesReq)
+                    lock.lock(); out[i] = r; lock.unlock()
+                }
+                i += workers
             }
         }
         return out.compactMap { $0 }
     }
 
-    static func analyze(_ asset: PHAsset) -> TasteResult {
+    static func analyze(_ asset: PHAsset, cls: VNClassifyImageRequest, aes: VNRequest?) -> TasteResult {
         let failed = TasteResult(id: asset.localIdentifier, aes: -99, util: false, food: false)
         let opts = PHImageRequestOptions()
         opts.isSynchronous = true
@@ -342,24 +357,23 @@ enum TasteAnalyzer {
         opts.isNetworkAccessAllowed = false
         var img: UIImage?
         PHImageManager.default().requestImage(
-            for: asset, targetSize: CGSize(width: 384, height: 384),
+            for: asset, targetSize: CGSize(width: 256, height: 256),
             contentMode: .aspectFill, options: opts
         ) { i, _ in img = i }
         guard let cg = img?.cgImage else { return failed }
 
         let handler = VNImageRequestHandler(cgImage: cg, options: [:])
-        let cls = VNClassifyImageRequest()
-        var aes: Float = 0.5
+        var reqs: [VNRequest] = [cls]
+        if let aes { reqs.append(aes) }
+        try? handler.perform(reqs)
+
+        var score: Float = 0.5
         var util = false
-        if #available(iOS 18.0, *) {
-            let ar = VNCalculateImageAestheticsScoresRequest()
-            try? handler.perform([cls, ar])
-            if let o = ar.results?.first {
-                aes = o.overallScore
-                util = o.isUtility
-            }
-        } else {
-            try? handler.perform([cls])
+        if #available(iOS 18.0, *),
+           let ar = aes as? VNCalculateImageAestheticsScoresRequest,
+           let o = ar.results?.first {
+            score = o.overallScore
+            util = o.isUtility
         }
         var food = false
         for o in cls.results ?? [] where o.confidence > 0.3 {
@@ -367,12 +381,12 @@ enum TasteAnalyzer {
             if foodWords.contains(where: { id.contains($0) }) { food = true }
             if o.confidence > 0.5, utilWords.contains(where: { id.contains($0) }) { util = true }
         }
-        return TasteResult(id: asset.localIdentifier, aes: aes, util: util, food: food)
+        return TasteResult(id: asset.localIdentifier, aes: score, util: util, food: food)
     }
 }
 
 enum MotionAnalyzer {
-    /// Mean frame-to-frame difference of the Live Photo's video (0 = frozen, higher = more movement).
+    /// Mean difference between 3 frames of the Live Photo's video (0 = frozen, higher = more movement).
     static func score(_ asset: PHAsset) async -> Float? {
         guard let videoRes = MediaEditor.resources(asset).video else { return nil }
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("motion-\(UUID().uuidString).mov")
@@ -381,28 +395,41 @@ enum MotionAnalyzer {
 
         let v = AVURLAsset(url: tmp)
         guard let dur = try? await v.load(.duration), dur.seconds > 0.2 else { return nil }
-        let gen = AVAssetImageGenerator(asset: v)
-        gen.appliesPreferredTrackTransform = true
-        gen.maximumSize = CGSize(width: 96, height: 96)
-        let tol = CMTime(seconds: 0.04, preferredTimescale: 600)
-        gen.requestedTimeToleranceBefore = tol
-        gen.requestedTimeToleranceAfter = tol
 
-        var frames: [[UInt8]] = []
-        for f in [0.1, 0.3, 0.5, 0.7, 0.9] {
-            let t = CMTime(seconds: dur.seconds * f, preferredTimescale: 600)
-            if let r = try? await gen.image(at: t), let g = Analyzer.grayBuffer(r.image, side: 48) {
-                frames.append(g)
+        func sample(exact: Bool) async -> [[UInt8]] {
+            let gen = AVAssetImageGenerator(asset: v)
+            gen.appliesPreferredTrackTransform = true
+            gen.maximumSize = CGSize(width: 96, height: 96)
+            if exact {
+                let tol = CMTime(seconds: 0.05, preferredTimescale: 600)
+                gen.requestedTimeToleranceBefore = tol
+                gen.requestedTimeToleranceAfter = tol
             }
+            var out: [[UInt8]] = []
+            for f in [0.1, 0.5, 0.9] {
+                let t = CMTime(seconds: dur.seconds * f, preferredTimescale: 600)
+                if let r = try? await gen.image(at: t), let g = Analyzer.grayBuffer(r.image, side: 48) {
+                    out.append(g)
+                }
+            }
+            return out
         }
-        guard frames.count >= 3 else { return nil }
-        var total = 0.0
-        for i in 1..<frames.count {
-            var sum = 0
-            for j in 0..<frames[i].count { sum += abs(Int(frames[i][j]) - Int(frames[i - 1][j])) }
-            total += Double(sum) / Double(frames[i].count)
+
+        func difference(_ frames: [[UInt8]]) -> Float? {
+            guard frames.count == 3 else { return nil }
+            var total = 0.0
+            for i in 1..<3 {
+                var sum = 0
+                for j in 0..<frames[i].count { sum += abs(Int(frames[i][j]) - Int(frames[i - 1][j])) }
+                total += Double(sum) / Double(frames[i].count)
+            }
+            return Float(total / 2)
         }
-        return Float(total / Double(frames.count - 1))
+
+        // Fast path: nearest keyframes (cheap). If they all look identical the clip probably has one
+        // keyframe, so fall back to exact frames.
+        if let d = difference(await sample(exact: false)), d > 0.3 { return d }
+        return difference(await sample(exact: true))
     }
 }
 
@@ -461,14 +488,14 @@ enum MediaEditor {
         return data as Data
     }
 
-    static func saveNewPhoto(_ data: Data, uti: String, like asset: PHAsset) async -> Bool {
+    static func saveNewPhoto(_ data: Data, uti: String, like asset: PHAsset, keepDate: Bool) async -> Bool {
         do {
             try await PHPhotoLibrary.shared().performChanges {
                 let req = PHAssetCreationRequest.forAsset()
                 let o = PHAssetResourceCreationOptions()
                 o.uniformTypeIdentifier = uti
                 req.addResource(with: .photo, data: data, options: o)
-                req.creationDate = asset.creationDate
+                if keepDate { req.creationDate = asset.creationDate }
                 req.location = asset.location
                 req.isFavorite = asset.isFavorite
             }
@@ -478,20 +505,20 @@ enum MediaEditor {
         }
     }
 
-    static func process(kind: EditKind, asset: PHAsset) async -> EditOutcome? {
+    static func process(kind: EditKind, asset: PHAsset, keepDate: Bool) async -> EditOutcome? {
         switch kind {
-        case .compress: return await compress(asset)
-        case .liveStill: return await liveStill(asset)
-        case .liveVideo: return await liveVideo(asset)
+        case .compress: return await compress(asset, keepDate: keepDate)
+        case .liveStill: return await liveStill(asset, keepDate: keepDate)
+        case .liveVideo: return await liveVideo(asset, keepDate: keepDate)
         case .liveBoth:
-            guard let v = await liveVideo(asset) else { return nil }
-            guard let s = await liveStill(asset) else { return nil }
+            guard let v = await liveVideo(asset, keepDate: keepDate) else { return nil }
+            guard let s = await liveStill(asset, keepDate: keepDate) else { return nil }
             return EditOutcome(newBytes: v.newBytes + s.newBytes, usedFrame: s.usedFrame)
         }
     }
 
     /// Screenshot (usually PNG) -> compressed HEIC copy, same pixels and colour space.
-    static func compress(_ asset: PHAsset) async -> EditOutcome? {
+    static func compress(_ asset: PHAsset, keepDate: Bool) async -> EditOutcome? {
         let rs = PHAssetResource.assetResources(for: asset)
         guard let res = rs.first(where: { $0.type == .fullSizePhoto }) ?? rs.first(where: { $0.type == .photo }),
               let data = await readData(res),
@@ -501,77 +528,30 @@ enum MediaEditor {
         let orientation = props?[kCGImagePropertyOrientation] as? UInt32
         guard let heic = encodeHEIC(cg, quality: 0.75, orientation: orientation),
               heic.count < data.count else { return nil }           // skip if it wouldn't be smaller
-        guard await saveNewPhoto(heic, uti: "public.heic", like: asset) else { return nil }
+        guard await saveNewPhoto(heic, uti: "public.heic", like: asset, keepDate: keepDate) else { return nil }
         return EditOutcome(newBytes: Int64(heic.count))
     }
 
-    /// Live Photo -> normal photo. Picks the sharpest moment; keeps the original still unless a video
-    /// frame is clearly sharper (video frames have lower resolution than the still).
-    static func liveStill(_ asset: PHAsset) async -> EditOutcome? {
-        let (stillRes, videoRes) = resources(asset)
-        guard let stillRes, let stillData = await readData(stillRes) else { return nil }
-        let stillUTI = stillRes.uniformTypeIdentifier
-
-        func keepOriginal() async -> EditOutcome? {
-            guard await saveNewPhoto(stillData, uti: stillUTI, like: asset) else { return nil }
-            return EditOutcome(newBytes: Int64(stillData.count))
+    /// Live Photo -> normal HEIC picture, keeping the current shot (the Live Photo's still).
+    /// HEIC stills are saved as they are; anything else (e.g. an edited JPEG) is re-encoded to HEIC.
+    static func liveStill(_ asset: PHAsset, keepDate: Bool) async -> EditOutcome? {
+        guard let stillRes = resources(asset).still, let data = await readData(stillRes) else { return nil }
+        let uti = stillRes.uniformTypeIdentifier.lowercased()
+        if uti == "public.heic" || uti == "public.heif" {
+            guard await saveNewPhoto(data, uti: "public.heic", like: asset, keepDate: keepDate) else { return nil }
+            return EditOutcome(newBytes: Int64(data.count))
         }
-
-        guard let videoRes else { return await keepOriginal() }
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("live-\(UUID().uuidString).mov")
-        defer { try? FileManager.default.removeItem(at: tmp) }
-        guard await writeFile(videoRes, to: tmp) else { return await keepOriginal() }
-
-        let vAsset = AVURLAsset(url: tmp)
-        guard let dur = try? await vAsset.load(.duration), dur.seconds > 0 else { return await keepOriginal() }
-        let secs = dur.seconds
-
-        // Score the original still.
-        var stillScore: Float = 0
-        if let src = CGImageSourceCreateWithData(stillData as CFData, nil) {
-            let topts: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: 1024
-            ]
-            if let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, topts as CFDictionary) {
-                stillScore = sharpness(thumb)
-            }
-        }
-
-        // Score ~20 frames across the clip (slight preference for the middle, where the still was taken).
-        let gen = AVAssetImageGenerator(asset: vAsset)
-        gen.appliesPreferredTrackTransform = true
-        gen.maximumSize = CGSize(width: 1024, height: 1024)
-        let tol = CMTime(seconds: 0.03, preferredTimescale: 600)
-        gen.requestedTimeToleranceBefore = tol
-        gen.requestedTimeToleranceAfter = tol
-        var best: (score: Float, time: Double)?
-        let n = 20
-        for i in 0..<n {
-            let t = secs * (Double(i) + 0.5) / Double(n)
-            guard let r = try? await gen.image(at: CMTime(seconds: t, preferredTimescale: 600)) else { continue }
-            let centre = 1 - 0.15 * abs(t - secs / 2) / (secs / 2)
-            let score = sharpness(r.image) * Float(centre)
-            if best == nil || score > best!.score { best = (score, t) }
-        }
-
-        if let b = best, b.score > stillScore * 1.2 {
-            let full = AVAssetImageGenerator(asset: vAsset)
-            full.appliesPreferredTrackTransform = true
-            full.requestedTimeToleranceBefore = tol
-            full.requestedTimeToleranceAfter = tol
-            if let r = try? await full.image(at: CMTime(seconds: b.time, preferredTimescale: 600)),
-               let heic = encodeHEIC(r.image, quality: 0.9, orientation: nil),
-               await saveNewPhoto(heic, uti: "public.heic", like: asset) {
-                return EditOutcome(newBytes: Int64(heic.count), usedFrame: true)
-            }
-        }
-        return await keepOriginal()
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+        let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+        let orientation = props?[kCGImagePropertyOrientation] as? UInt32
+        guard let heic = encodeHEIC(cg, quality: 0.85, orientation: orientation),
+              await saveNewPhoto(heic, uti: "public.heic", like: asset, keepDate: keepDate) else { return nil }
+        return EditOutcome(newBytes: Int64(heic.count))
     }
 
     /// Save the Live Photo's inner video as a normal video.
-    static func liveVideo(_ asset: PHAsset) async -> EditOutcome? {
+    static func liveVideo(_ asset: PHAsset, keepDate: Bool) async -> EditOutcome? {
         guard let videoRes = resources(asset).video else { return nil }
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -585,7 +565,7 @@ enum MediaEditor {
                 let o = PHAssetResourceCreationOptions()
                 o.shouldMoveFile = true
                 req.addResource(with: .video, fileURL: url, options: o)
-                req.creationDate = asset.creationDate
+                if keepDate { req.creationDate = asset.creationDate }
                 req.location = asset.location
             }
         } catch {
@@ -835,12 +815,14 @@ final class LibraryModel: ObservableObject {
         return r.blur
     }
 
-    func startAnalysis() {
+    private func startAnalysis() {
         guard !analyzing else { return }
         let targets = items
             .filter { !$0.isVideo && recs[$0.id]?.hash == nil }
+            .sorted { $0.date > $1.date }
             .map(\.asset)
         guard !targets.isEmpty else { return }
+        activeJob = "blur"
         analyzing = true
         analysisDone = 0
         analysisTotal = targets.count
@@ -872,10 +854,18 @@ final class LibraryModel: ObservableObject {
             saveCache()
             refreshDuplicates()
             analysisVersion += 1
+            jobFinished("blur")
         }
     }
 
-    // MARK: Suggestion jobs (Live → Photo, Maybe Delete)
+    // MARK: Suggestion jobs (Live → Photo, Maybe Delete): one heavy job at a time
+
+    @Published var queuedJobs: [String] = []
+    @Published var tasteVersion = 0
+    @Published var motionVersion = 0
+    private var activeJob: String?
+    private var tasteTask: Task<Void, Never>?
+    private var motionTask: Task<Void, Never>?
 
     func motion(of id: String) -> Float? {
         guard let m = recs[id]?.motion, m >= 0 else { return nil }
@@ -890,17 +880,55 @@ final class LibraryModel: ObservableObject {
         return nil
     }
 
-    func startTaste() {
+    func requestJob(_ key: String) {
+        if activeJob == key || queuedJobs.contains(key) { return }
+        if activeJob != nil {
+            queuedJobs.append(key)
+            return
+        }
+        startJob(key)
+    }
+
+    private func startJob(_ key: String) {
+        switch key {
+        case "blur": startAnalysis()
+        case "taste": startTaste()
+        case "motion": startMotion()
+        default: break
+        }
+        if activeJob == nil, !queuedJobs.isEmpty { startJob(queuedJobs.removeFirst()) }
+    }
+
+    private func jobFinished(_ key: String) {
+        if activeJob == key { activeJob = nil }
+        if activeJob == nil, !queuedJobs.isEmpty { startJob(queuedJobs.removeFirst()) }
+    }
+
+    func stopJob(_ key: String) {
+        queuedJobs.removeAll { $0 == key }
+        switch key {
+        case "blur": analysisTask?.cancel()
+        case "taste": tasteTask?.cancel()
+        case "motion": motionTask?.cancel()
+        default: break
+        }
+    }
+
+    private func startTaste() {
         guard jobs["taste"]?.running != true else { return }
         let targets = items
             .filter { !$0.isVideo && !$0.isScreenshot && recs[$0.id]?.aes == nil }
+            .sorted { $0.date > $1.date }                 // newest first, so useful results appear early
             .map(\.asset)
         guard !targets.isEmpty else { return }
+        activeJob = "taste"
         jobs["taste"] = JobState(running: true, done: 0, total: targets.count)
-        Task {
+        tasteTask = Task {
             var processed = 0
-            let batchSize = 120
+            var lastBump = Date.distantPast
+            let batchSize = 60
             for start in stride(from: 0, to: targets.count, by: batchSize) {
+                if Task.isCancelled { break }
                 let batch = Array(targets[start..<min(start + batchSize, targets.count)])
                 let results = await Task.detached(priority: .utility) { TasteAnalyzer.run(batch) }.value
                 for r in results {
@@ -910,24 +938,31 @@ final class LibraryModel: ObservableObject {
                 }
                 processed += batch.count
                 jobs["taste"] = JobState(running: true, done: processed, total: targets.count)
-                analysisVersion += 1
+                if Date().timeIntervalSince(lastBump) > 2 { tasteVersion += 1; lastBump = Date() }
                 if processed % 1200 == 0 { saveCache() }
             }
             jobs["taste"]?.running = false
-            analysisVersion += 1
+            tasteVersion += 1
             saveCache()
+            jobFinished("taste")
         }
     }
 
-    func startMotion() {
+    private func startMotion() {
         guard jobs["motion"]?.running != true else { return }
-        let targets = items.filter { $0.isLive && recs[$0.id]?.motion == nil }.map(\.asset)
+        let targets = items
+            .filter { $0.isLive && recs[$0.id]?.motion == nil }
+            .sorted { $0.date > $1.date }
+            .map(\.asset)
         guard !targets.isEmpty else { return }
+        activeJob = "motion"
         jobs["motion"] = JobState(running: true, done: 0, total: targets.count)
-        Task {
+        motionTask = Task {
             var processed = 0
-            let width = 4
+            var lastBump = Date.distantPast
+            let width = 2
             for start in stride(from: 0, to: targets.count, by: width) {
+                if Task.isCancelled { break }
                 let group = Array(targets[start..<min(start + width, targets.count)])
                 let scores: [(String, Float)] = await withTaskGroup(of: (String, Float).self) { g in
                     for a in group {
@@ -940,23 +975,27 @@ final class LibraryModel: ObservableObject {
                 for (id, m) in scores { recs[id]?.motion = m }
                 processed += group.count
                 jobs["motion"] = JobState(running: true, done: processed, total: targets.count)
-                if processed % 20 == 0 { analysisVersion += 1 }
+                if Date().timeIntervalSince(lastBump) > 2 { motionVersion += 1; lastBump = Date() }
                 if processed % 200 == 0 { saveCache() }
             }
             jobs["motion"]?.running = false
-            analysisVersion += 1
+            motionVersion += 1
             saveCache()
+            jobFinished("motion")
         }
     }
 
     func resetSuggestions() {
+        stopJob("taste")
+        stopJob("motion")
         for k in recs.keys {
             recs[k]?.motion = nil
             recs[k]?.aes = nil
             recs[k]?.util = nil
             recs[k]?.food = nil
         }
-        analysisVersion += 1
+        tasteVersion += 1
+        motionVersion += 1
         saveCache()
     }
 
@@ -970,7 +1009,14 @@ final class LibraryModel: ObservableObject {
         dupGroups = []
         analysisVersion += 1
         saveCache()
-        startAnalysis()
+        // Restart once the cancelled run has wound down.
+        Task {
+            for _ in 0..<40 {
+                if activeJob != "blur" { break }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+            requestJob("blur")
+        }
     }
 
     func refreshDuplicates() {
@@ -994,7 +1040,7 @@ final class LibraryModel: ObservableObject {
 
     /// Runs the edit on each item, optionally deletes the originals afterwards.
     /// Returns a short summary for the toast and the ids that were deleted.
-    func performEdit(kind: EditKind, items: [MediaItem], deleteOriginals: Bool) async -> (String, Set<String>) {
+    func performEdit(kind: EditKind, items: [MediaItem], keepDate: Bool, deleteOriginals: Bool) async -> (String, Set<String>) {
         let todo = items.filter { kind == .compress ? $0.isScreenshot : $0.isLive }
         guard !todo.isEmpty else { return ("Nothing to do for the selected items", []) }
 
@@ -1008,7 +1054,7 @@ final class LibraryModel: ObservableObject {
             busyText = "Working… \(i + 1)/\(todo.count)"
             let asset = it.asset
             let r = await Task.detached(priority: .userInitiated) {
-                await MediaEditor.process(kind: kind, asset: asset)
+                await MediaEditor.process(kind: kind, asset: asset, keepDate: keepDate)
             }.value
             if let r {
                 okIDs.insert(it.id)
@@ -1096,6 +1142,7 @@ struct Sig: Equatable {
 final class ListCache {
     var d: [MediaFilter: [SectionData]] = [:]
     var sig = Sig()
+    var sigs: [MediaFilter: Sig] = [:]
     var byID: [String: MediaItem] = [:]
     var byIDVersion = -1
 }
@@ -1104,6 +1151,71 @@ struct PreviewRequest: Identifiable {
     let id = UUID()
     let list: [MediaItem]
     let index: Int
+}
+
+struct EditOptionsView: View {
+    let kind: EditKind
+    let count: Int
+    let onStart: (_ keepDate: Bool, _ deleteOriginals: Bool) -> Void
+    let onCancel: () -> Void
+
+    @State private var keepDate = true
+    @State private var deleteOriginals = false
+
+    private var title: String {
+        switch kind {
+        case .compress: return "Compress \(count) screenshot\(count == 1 ? "" : "s") to HEIC"
+        case .liveStill: return "Convert \(count) Live Photo\(count == 1 ? "" : "s") to normal pictures"
+        case .liveVideo: return "Save the video of \(count) Live Photo\(count == 1 ? "" : "s")"
+        case .liveBoth: return "Save picture + video for \(count) Live Photo\(count == 1 ? "" : "s")"
+        }
+    }
+
+    private var note: String {
+        if kind == .liveVideo && deleteOriginals { return "Deleting the originals also removes their still pictures." }
+        return deleteOriginals
+            ? "Originals are deleted after the new copies are saved. iOS will ask you to confirm."
+            : "Originals stay untouched. Deleting them is what actually frees space."
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text(title).font(.headline)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Date of the new copies").font(.subheadline.weight(.semibold))
+                Picker("Date", selection: $keepDate) {
+                    Text("Same as original").tag(true)
+                    Text("Current time").tag(false)
+                }
+                .pickerStyle(.segmented)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Originals").font(.subheadline.weight(.semibold))
+                Picker("Originals", selection: $deleteOriginals) {
+                    Text("Keep").tag(false)
+                    Text("Delete").tag(true)
+                }
+                .pickerStyle(.segmented)
+                Text(note).font(.footnote).foregroundStyle(.secondary)
+            }
+
+            HStack {
+                Button("Cancel", role: .cancel) { onCancel() }
+                Spacer()
+                Button {
+                    onStart(keepDate, deleteOriginals)
+                } label: {
+                    Text(deleteOriginals ? "Save & delete originals" : "Save copies").bold()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(deleteOriginals ? .red : .accentColor)
+            }
+        }
+        .padding(20)
+        .presentationDetents([.height(340)])
+    }
 }
 
 // MARK: - Edit dialogs + busy overlay
@@ -1136,24 +1248,14 @@ struct EditActions: ViewModifier {
         }
     }
 
-    private func run(deleteOriginals: Bool) {
+    private func run(keepDate: Bool, deleteOriginals: Bool) {
         guard let req = request, let kind = req.kind else { return }
         request = nil
         Task {
-            let (msg, deleted) = await model.performEdit(kind: kind, items: req.items, deleteOriginals: deleteOriginals)
+            let (msg, deleted) = await model.performEdit(kind: kind, items: req.items,
+                                                         keepDate: keepDate, deleteOriginals: deleteOriginals)
             toaster.show(msg)
             onFinished(deleted)
-        }
-    }
-
-    private var stage2Message: String {
-        switch request?.kind {
-        case .compress:
-            return "A compressed HEIC copy is saved first (same pixels, usually much smaller than PNG). Deleting the originals is what actually frees the space."
-        case .liveVideo:
-            return "Deleting the originals also removes their still photos."
-        default:
-            return "The new copy is saved first. Deleting the originals is what actually frees the space."
         }
     }
 
@@ -1165,21 +1267,16 @@ struct EditActions: ViewModifier {
                 Button("Picture + video (separate)") { choose(.liveBoth) }
                 Button("Cancel", role: .cancel) { request = nil }
             } message: {
-                Text("A normal picture uses the best shot: the original still, unless a video frame is clearly sharper (video frames have lower resolution).")
+                Text("A normal picture keeps the current shot and is saved as HEIC.")
             }
-            .background(
-                Color.clear.confirmationDialog(
-                    "Original \(request?.items.count ?? 0) item(s)?",
-                    isPresented: stage2,
-                    titleVisibility: .visible
-                ) {
-                    Button("Keep originals") { run(deleteOriginals: false) }
-                    Button("Delete originals", role: .destructive) { run(deleteOriginals: true) }
-                    Button("Cancel", role: .cancel) { request = nil }
-                } message: {
-                    Text(stage2Message)
-                }
-            )
+            .sheet(isPresented: stage2) {
+                EditOptionsView(
+                    kind: request?.kind ?? .compress,
+                    count: request?.items.count ?? 0,
+                    onStart: { keepDate, del in run(keepDate: keepDate, deleteOriginals: del) },
+                    onCancel: { request = nil }
+                )
+            }
             .overlay {
                 if let t = model.busyText {
                     ZStack {
@@ -1221,23 +1318,32 @@ struct ContentView: View {
     @State private var preview: PreviewRequest?
     @State private var showSettings = false
     @State private var editRequest: EditRequest?
+    @State private var jobDebounce: Task<Void, Never>?
 
     private var current: MediaFilter { pageID ?? .all }
 
     // MARK: Data
 
-    private func sections(for f: MediaFilter) -> [SectionData] {
-        let sig = Sig(version: model.version, analysisVersion: model.analysisVersion,
-                      sort: sortKey, desc: descending, blur: blurThreshold, countICloud: countICloud,
-                      motion: motionThreshold, taste: tasteThreshold)
-        if cache.sig != sig {
-            cache.d.removeAll()
-            cache.sig = sig
+    private func sig(for f: MediaFilter) -> Sig {
+        var g = Sig(version: model.version, analysisVersion: 0, sort: sortKey, desc: descending,
+                    blur: 0, countICloud: countICloud, motion: 0, taste: 0)
+        switch f {
+        case .blurry: g.analysisVersion = model.analysisVersion; g.blur = blurThreshold
+        case .duplicates: g.analysisVersion = model.analysisVersion
+        case .liveSuggest: g.analysisVersion = model.motionVersion; g.motion = motionThreshold
+        case .lowValue: g.analysisVersion = model.tasteVersion; g.taste = tasteThreshold
+        default: break
         }
-        if let c = cache.d[f] { return c }
-        let s = buildSections(f)
-        cache.d[f] = s
-        return s
+        return g
+    }
+
+    private func sections(for f: MediaFilter) -> [SectionData] {
+        let g = sig(for: f)
+        if cache.sigs[f] == g, let c = cache.d[f] { return c }
+        let built = buildSections(f)
+        cache.d[f] = built
+        cache.sigs[f] = g
+        return built
     }
 
     private func include(_ it: MediaItem, _ f: MediaFilter) -> Bool {
@@ -1332,9 +1438,18 @@ struct ContentView: View {
                 }
             }
             .onChange(of: pageID) { _, new in
-                if new == .blurry || new == .duplicates { model.startAnalysis() }
-                if new == .liveSuggest { model.startMotion() }
-                if new == .lowValue { model.startTaste() }
+                // Only start analysis once you stay on a tab (not while swiping past it),
+                // and never more than one heavy job at a time.
+                jobDebounce?.cancel()
+                let key: String? = (new == .blurry || new == .duplicates) ? "blur"
+                    : new == .liveSuggest ? "motion"
+                    : new == .lowValue ? "taste" : nil
+                if let key {
+                    jobDebounce = Task {
+                        try? await Task.sleep(for: .seconds(1))
+                        if !Task.isCancelled { await model.requestJob(key) }
+                    }
+                }
             }
             .onChange(of: countICloud) { _, _ in model.refreshDuplicates() }
             .fullScreenCover(item: $preview) { req in
@@ -1637,6 +1752,14 @@ struct GridPage: View {
         }
     }
 
+    private var jobKey: String {
+        switch filter {
+        case .liveSuggest: return "motion"
+        case .lowValue: return "taste"
+        default: return "blur"
+        }
+    }
+
     private var hint: String? {
         switch filter {
         case .liveSuggest: return "Live Photos that barely move. A normal picture would do — use Select › Live Editor."
@@ -1688,10 +1811,19 @@ struct GridPage: View {
         if banner.running {
             VStack(spacing: 3) {
                 ProgressView(value: Double(banner.done), total: Double(max(banner.total, 1)))
-                Text("Analyzing on this iPhone… \(banner.done)/\(banner.total)")
-                    .font(.caption2).foregroundStyle(.secondary)
+                HStack {
+                    Text("Analyzing newest first… \(banner.done)/\(banner.total)")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Stop") { model.stopJob(jobKey) }
+                        .font(.caption2.weight(.semibold))
+                }
             }
             .padding(.horizontal).padding(.bottom, 8)
+        } else if model.queuedJobs.contains(jobKey) {
+            Text("Waiting for another analysis to finish…")
+                .font(.caption2).foregroundStyle(.secondary)
+                .padding(.bottom, 8)
         }
     }
 
