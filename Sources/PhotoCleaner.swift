@@ -15,6 +15,7 @@ struct PhotoCleanerApp: App {
 // MARK: - Basic types
 
 enum MediaFilter: String, CaseIterable, Identifiable {
+    case photos = "Photos"       // ordinary still photos only: excludes screenshots and Live Photos
     case all = "All"
     case videos = "Videos"
     case screenshots = "Screenshots"
@@ -99,6 +100,37 @@ extension PHAssetResource {
     }
 }
 
+// MARK: - Liquid Glass
+
+/// Uses native Liquid Glass on iOS 26, with a material fallback for iOS 17–25.
+struct LiquidGlassModifier<S: Shape>: ViewModifier {
+    let shape: S
+    var tint: Color? = nil
+    var interactive = false
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            let glass = tint.map { Glass.regular.tint($0) } ?? Glass.regular
+            if interactive {
+                content.glassEffect(glass.interactive(), in: shape)
+            } else {
+                content.glassEffect(glass, in: shape)
+            }
+        } else {
+            content
+                .background(.ultraThinMaterial, in: shape)
+                .overlay(shape.stroke(.white.opacity(0.22), lineWidth: 1))
+        }
+    }
+}
+
+extension View {
+    func liquidGlass<S: Shape>(in shape: S, tint: Color? = nil, interactive: Bool = false) -> some View {
+        modifier(LiquidGlassModifier(shape: shape, tint: tint, interactive: interactive))
+    }
+}
+
 // MARK: - Toast (top banner, disappears after 3 s)
 
 @MainActor
@@ -125,10 +157,11 @@ struct ToastLayer: ViewModifier {
                 if let t = toaster.text {
                     Text(t)
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(.primary)
                         .multilineTextAlignment(.center)
-                        .padding(.horizontal, 16).padding(.vertical, 10)
-                        .background(Color.black.opacity(0.88), in: RoundedRectangle(cornerRadius: 20))
+                        .padding(.horizontal, 18).padding(.vertical, 12)
+                        .liquidGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                        .shadow(color: .black.opacity(0.18), radius: 16, y: 6)
                         .padding(.horizontal, 12)
                         .padding(.top, 8)
                         .transition(.move(edge: .top).combined(with: .opacity))
@@ -391,22 +424,66 @@ enum MediaEditor {
         return EditOutcome(newBytes: Int64(heic.count))
     }
 
-    /// Live Photo -> normal HEIC picture, keeping the current shot (the Live Photo's still).
-    /// HEIC stills are saved as they are; anything else (e.g. an edited JPEG) is re-encoded to HEIC.
+    /// Live Photo -> ordinary HEIC. Compare the saved still with sampled frames from
+    /// the paired motion clip and export the sharpest usable frame.
     static func liveStill(_ asset: PHAsset, keepDate: Bool) async -> EditOutcome? {
-        guard let stillRes = resources(asset).still, let data = await readData(stillRes) else { return nil }
-        let uti = stillRes.uniformTypeIdentifier.lowercased()
-        if uti == "public.heic" || uti == "public.heif" {
-            guard await saveNewPhoto(data, uti: "public.heic", like: asset, keepDate: keepDate) else { return nil }
-            return EditOutcome(newBytes: Int64(data.count))
-        }
-        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
-              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+        guard let stillRes = resources(asset).still, let data = await readData(stillRes),
+              let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let original = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+
         let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
         let orientation = props?[kCGImagePropertyOrientation] as? UInt32
-        guard let heic = encodeHEIC(cg, quality: 0.85, orientation: orientation),
+        var chosen = original
+        var usedFrame = false
+        let originalSharpness = sharpness(original)
+
+        if let candidate = await sharpestMotionFrame(asset), candidate.score > originalSharpness * 1.02 {
+            chosen = candidate.image
+            usedFrame = true
+        }
+
+        guard let heic = encodeHEIC(chosen, quality: 0.86, orientation: usedFrame ? nil : orientation),
               await saveNewPhoto(heic, uti: "public.heic", like: asset, keepDate: keepDate) else { return nil }
-        return EditOutcome(newBytes: Int64(heic.count))
+        return EditOutcome(newBytes: Int64(heic.count), usedFrame: usedFrame)
+    }
+
+    private static func sharpestMotionFrame(_ asset: PHAsset) async -> (image: CGImage, score: Float)? {
+        guard let videoResource = resources(asset).video else { return nil }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        do { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
+        catch { return nil }
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let fileName = videoResource.originalFilename.isEmpty ? "live-motion.mov" : videoResource.originalFilename
+        let url = directory.appendingPathComponent(fileName)
+        guard await writeFile(videoResource, to: url) else { return nil }
+
+        let video = AVURLAsset(url: url)
+        let duration = CMTimeGetSeconds(video.duration)
+        guard duration.isFinite, duration > 0.15 else { return nil }
+
+        let generator = AVAssetImageGenerator(asset: video)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 2048, height: 2048)
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = CMTime(value: 1, timescale: 15)
+
+        var bestImage: CGImage?
+        var bestScore: Float = 0
+        // Avoid the transition endpoints and sample 15 frames across the motion clip.
+        for sample in 1...15 {
+            let seconds = duration * Double(sample) / 16.0
+            let time = CMTime(seconds: seconds, preferredTimescale: 600)
+            if let frame = try? generator.copyCGImage(at: time, actualTime: nil) {
+                let score = sharpness(frame)
+                if score > bestScore {
+                    bestScore = score
+                    bestImage = frame
+                }
+            }
+        }
+        guard let bestImage else { return nil }
+        return (bestImage, bestScore)
     }
 
     /// Save the Live Photo's inner video as a normal video.
@@ -891,52 +968,109 @@ struct EditOptionsView: View {
     let onStart: (_ keepDate: Bool, _ deleteOriginals: Bool) -> Void
     let onCancel: () -> Void
 
-    @State private var deleteOriginals = false
+    // Screenshot originals are kept by default; Live Photo originals are deleted by default.
+    @State private var deleteOriginals: Bool
+
+    init(kind: EditKind, count: Int,
+         onStart: @escaping (_ keepDate: Bool, _ deleteOriginals: Bool) -> Void,
+         onCancel: @escaping () -> Void) {
+        self.kind = kind
+        self.count = count
+        self.onStart = onStart
+        self.onCancel = onCancel
+        _deleteOriginals = State(initialValue: kind != .compress)
+    }
 
     private var title: String {
         switch kind {
-        case .compress: return "Compress \(count) screenshot\(count == 1 ? "" : "s") to HEIC"
-        case .liveStill: return "Convert \(count) Live Photo\(count == 1 ? "" : "s") to normal pictures"
-        case .liveVideo: return "Save the video of \(count) Live Photo\(count == 1 ? "" : "s")"
-        case .liveBoth: return "Save picture + video for \(count) Live Photo\(count == 1 ? "" : "s")"
+        case .compress: return "Optimize \(count) screenshot\(count == 1 ? "" : "s")"
+        case .liveStill: return "Create normal photo\(count == 1 ? "" : "s")"
+        case .liveVideo: return "Save Live Photo video\(count == 1 ? "" : "s")"
+        case .liveBoth: return "Save photo + video copies"
         }
     }
 
     private var note: String {
-        if kind == .liveVideo && deleteOriginals { return "Deleting the originals also removes their still pictures." }
-        return deleteOriginals
-            ? "Originals are deleted after the new copies are saved. iOS will ask you to confirm."
-            : "Originals stay untouched. Deleting them is what actually frees space."
+        if deleteOriginals {
+            if kind == .liveVideo {
+                return "The new video will be saved, then the original Live Photo (including its still image) will be deleted."
+            }
+            return "New copies are saved first. The selected original assets are then sent to Photos for deletion."
+        }
+        return "Originals stay in your library. You can review the new copies before deleting anything."
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            Text(title).font(.headline)
+        VStack(alignment: .leading, spacing: 17) {
+            Capsule()
+                .fill(.secondary.opacity(0.35))
+                .frame(width: 38, height: 5)
+                .frame(maxWidth: .infinity)
+                .padding(.top, 2)
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Originals").font(.subheadline.weight(.semibold))
-                Picker("Originals", selection: $deleteOriginals) {
-                    Text("Keep").tag(false)
-                    Text("Delete").tag(true)
+            HStack(spacing: 12) {
+                Image(systemName: kind == .compress ? "sparkles" : "livephoto")
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(.tint)
+                    .frame(width: 46, height: 46)
+                    .liquidGlass(in: RoundedRectangle(cornerRadius: 15, style: .continuous),
+                                 tint: kind == .compress ? Color.accentColor.opacity(0.12) : Color.indigo.opacity(0.16))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(kind == .compress ? "Screenshot Optimizer" : "Live Editor")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text(title)
+                        .font(.title3.weight(.bold))
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .pickerStyle(.segmented)
-                Text(note).font(.footnote).foregroundStyle(.secondary)
             }
 
-            HStack {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack {
+                    Label("Original photos", systemImage: "photo.on.rectangle")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text(deleteOriginals ? "Delete" : "Keep")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(deleteOriginals ? Color.red : Color.primary)
+                }
+                Picker("Originals", selection: $deleteOriginals) {
+                    Text("Keep originals").tag(false)
+                    Text("Delete originals").tag(true)
+                }
+                .pickerStyle(.segmented)
+                Text(note)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(14)
+            .liquidGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+
+            HStack(spacing: 12) {
                 Button("Cancel", role: .cancel) { onCancel() }
-                Spacer()
+                    .buttonStyle(.bordered)
+                    .frame(maxWidth: .infinity)
                 Button {
                     onStart(false, deleteOriginals)
                 } label: {
-                    Text(deleteOriginals ? "Save & delete originals" : "Save copies").bold()
+                    Label(deleteOriginals ? "Save & delete" : "Save copies", systemImage: deleteOriginals ? "trash" : "checkmark")
+                        .fontWeight(.semibold)
+                        .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(deleteOriginals ? .red : .accentColor)
             }
         }
-        .padding(20)
-        .presentationDetents([.height(260)])
+        .padding(.horizontal, 22)
+        .padding(.top, 12)
+        .padding(.bottom, 24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .liquidGlass(in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .presentationDetents([.height(390)])
+        .presentationDragIndicator(.hidden)
+        .presentationBackground(.ultraThinMaterial)
+        .presentationCornerRadius(32)
     }
 }
 
@@ -989,7 +1123,7 @@ struct EditActions: ViewModifier {
                 Button("Picture + video (separate)") { choose(.liveBoth) }
                 Button("Cancel", role: .cancel) { request = nil }
             } message: {
-                Text("A normal picture keeps the current shot and is saved as HEIC.")
+                Text("The app checks sampled frames from the Live Photo motion clip and saves its sharpest frame as a normal HEIC photo.")
             }
             .sheet(isPresented: stage2) {
                 EditOptionsView(
@@ -1007,8 +1141,8 @@ struct EditActions: ViewModifier {
                             ProgressView().tint(.white)
                             Text(t).font(.footnote).foregroundStyle(.white)
                         }
-                        .padding(20)
-                        .background(Color.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 14))
+                        .padding(22)
+                        .liquidGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                     }
                 }
             }
@@ -1039,6 +1173,7 @@ struct ContentView: View {
     @State private var showSettings = false
     @State private var editRequest: EditRequest?
     @State private var jobDebounce: Task<Void, Never>?
+    @State private var hideTopControls = false
 
     private var current: MediaFilter { pageID ?? .all }
 
@@ -1066,6 +1201,7 @@ struct ContentView: View {
 
     private func include(_ it: MediaItem, _ f: MediaFilter) -> Bool {
         switch f {
+        case .photos: return !it.isVideo && !it.isScreenshot && !it.isLive
         case .all: return true
         case .videos: return it.isVideo
         case .screenshots: return it.isScreenshot
@@ -1117,7 +1253,10 @@ struct ContentView: View {
                     )
                 } else {
                     VStack(spacing: 0) {
-                        chipBar
+                        if !hideTopControls {
+                            chipBar
+                                .transition(.move(edge: .top).combined(with: .opacity))
+                        }
                         if model.isLoading {
                             VStack(spacing: 3) {
                                 ProgressView(value: model.progress)
@@ -1150,6 +1289,7 @@ struct ContentView: View {
                 }
             }
             .onChange(of: pageID) { _, new in
+                withAnimation(.snappy(duration: 0.22)) { hideTopControls = false }
                 // Only start analysis once you stay on the tab (not while swiping past it).
                 jobDebounce?.cancel()
                 if new == .blurry || new == .duplicates {
@@ -1184,20 +1324,24 @@ struct ContentView: View {
                 HStack(spacing: 8) {
                     ForEach(MediaFilter.allCases) { f in
                         Button {
-                            withAnimation { pageID = f }
+                            withAnimation(.snappy) { pageID = f }
                         } label: {
                             Text(f.rawValue)
-                                .font(.subheadline.weight(.medium))
-                                .padding(.horizontal, 13).padding(.vertical, 7)
-                                .background(current == f ? Color.accentColor : Color.gray.opacity(0.18))
-                                .foregroundStyle(current == f ? Color.white : Color.primary)
-                                .clipShape(Capsule())
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.horizontal, 15).padding(.vertical, 9)
+                                .foregroundStyle(current == f ? Color.primary : Color.secondary)
+                                .liquidGlass(in: Capsule(),
+                                            tint: current == f ? Color.accentColor.opacity(0.16) : nil,
+                                            interactive: true)
                         }
+                        .buttonStyle(.plain)
                         .id("chip-\(f.rawValue)")
                     }
                 }
-                .padding(.horizontal).padding(.vertical, 8)
+                .padding(.horizontal, 12).padding(.vertical, 9)
             }
+            .background(.ultraThinMaterial)
+            .overlay(alignment: .bottom) { Rectangle().fill(.white.opacity(0.12)).frame(height: 0.5) }
             .onChange(of: pageID) { _, new in
                 if let new { withAnimation { proxy.scrollTo("chip-\(new.rawValue)", anchor: .center) } }
             }
@@ -1221,7 +1365,10 @@ struct ContentView: View {
                             }
                         },
                         onRefresh: { await model.refresh(.incremental) },
-                        onAutoSelectDuplicates: autoSelectDuplicates
+                        onAutoSelectDuplicates: autoSelectDuplicates,
+                        onScrollDirection: { hide in
+                            withAnimation(.snappy(duration: 0.22)) { hideTopControls = hide }
+                        }
                     )
                     .containerRelativeFrame(.horizontal)
                     .id(f)
@@ -1280,34 +1427,53 @@ struct ContentView: View {
 
     private var selectionBar: some View {
         let k = kinds()
-        return HStack(spacing: 14) {
-            Button("Select all") {
-                selection = Set(sections(for: current).flatMap(\.items).map(\.id))
+        return VStack(spacing: 9) {
+            HStack {
+                Button {
+                    selection = Set(sections(for: current).flatMap(\.items).map(\.id))
+                } label: {
+                    Label("Select all", systemImage: "checkmark.circle")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .buttonStyle(.plain)
+                Spacer()
+                Button(role: .destructive) {
+                    deleteSelected()
+                } label: {
+                    Label("\(selection.count) · \(formatBytes(selectedBytes))", systemImage: "trash")
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1).minimumScaleFactor(0.75)
+                }
+                .disabled(selection.isEmpty)
+                .buttonStyle(.plain)
             }
-            .lineLimit(1)
-            Spacer()
-            if k.shots > 0 {
-                Button { startCompress() } label: {
-                    Label("Compress", systemImage: "arrow.down.right.and.arrow.up.left")
-                        .font(.body.weight(.semibold)).lineLimit(1)
+
+            HStack(spacing: 14) {
+                if k.shots > 0 {
+                    Button { startCompress() } label: {
+                        Label("Compress \(k.shots)", systemImage: "arrow.down.right.and.arrow.up.left")
+                            .font(.body.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                if k.lives > 0 {
+                    Button { startLive() } label: {
+                        Label("Live Editor \(k.lives)", systemImage: "livephoto")
+                            .font(.body.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.indigo)
+                }
+                if k.shots == 0 && k.lives == 0 {
+                    Text("Select screenshots or Live Photos")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            if k.lives > 0 {
-                Button { startLive() } label: {
-                    Label("Live Editor", systemImage: "livephoto")
-                        .font(.body.weight(.semibold)).lineLimit(1)
-                }
-            }
-            Button(role: .destructive) {
-                deleteSelected()
-            } label: {
-                Label("\(selection.count) · \(formatBytes(selectedBytes))", systemImage: "trash")
-                    .font(.body.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.7)
-            }
-            .disabled(selection.isEmpty)
+            .frame(maxWidth: .infinity, alignment: .center)
         }
-        .padding(.horizontal).padding(.vertical, 12)
-        .background(.bar)
+        .padding(.horizontal, 16).padding(.vertical, 11)
+        .liquidGlass(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .padding(.horizontal, 8).padding(.bottom, 5)
     }
 
     private func selectedItems() -> [MediaItem] {
@@ -1355,6 +1521,108 @@ struct FramePref: PreferenceKey {
 
 final class FrameStore { var frames: [String: CGRect] = [:] }
 
+struct GridScrollOffsetPreferenceKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
+struct GridContentHeightPreferenceKey: PreferenceKey {
+    static var defaultValue: CGFloat = 1
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+/// A wide hit target with a thumb that expands while being touched.
+struct DraggableScrollBar: View {
+    let viewportHeight: CGFloat
+    let contentHeight: CGFloat
+    let offset: CGFloat
+    let onScrub: (CGFloat) -> Void
+    @State private var dragging = false
+
+    private var thumbHeight: CGFloat {
+        min(viewportHeight, max(52, viewportHeight * viewportHeight / max(contentHeight, 1)))
+    }
+    private var thumbTravel: CGFloat { max(viewportHeight - thumbHeight, 1) }
+    private var scrollProgress: CGFloat {
+        min(max(-offset / max(contentHeight - viewportHeight, 1), 0), 1)
+    }
+    private var thumbY: CGFloat { thumbTravel * scrollProgress }
+
+    var body: some View {
+        GeometryReader { proxy in
+            ZStack(alignment: .topTrailing) {
+                Capsule()
+                    .fill(.secondary.opacity(0.12))
+                    .frame(width: 3)
+                    .padding(.trailing, 9)
+                Capsule()
+                    .fill(.ultraThinMaterial)
+                    .frame(width: dragging ? 13 : 6, height: thumbHeight)
+                    .liquidGlass(in: Capsule(), interactive: true)
+                    .shadow(color: .black.opacity(0.14), radius: 4, y: 1)
+                    .offset(y: thumbY)
+                    .padding(.trailing, dragging ? 4 : 7)
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        dragging = true
+                        let y = min(max(value.location.y - thumbHeight / 2, 0), thumbTravel)
+                        onScrub(min(max(y / thumbTravel, 0), 1))
+                    }
+                    .onEnded { _ in dragging = false }
+            )
+            .animation(.easeOut(duration: 0.12), value: dragging)
+        }
+        .frame(width: 22, height: viewportHeight)
+    }
+}
+
+/// In selection mode, a short swipe selects every tile crossed. Outside selection mode,
+/// long-press-then-drag enters selection without changing ordinary scrolling.
+struct GridSelectionGesture: ViewModifier {
+    let selecting: Bool
+    let onBegin: () -> Void
+    let onPoint: (CGPoint) -> Void
+    let onEnd: () -> Void
+    let onEnterSelection: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            // Once selection mode is active, a normal short swipe paints selection
+            // across each cell it crosses. The view can still scroll normally otherwise.
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 8, coordinateSpace: .named("grid"))
+                    .onChanged { value in
+                        guard selecting,
+                              store.frames.values.contains(where: { $0.contains(value.startLocation) }),
+                              abs(value.translation.width) >= abs(value.translation.height) * 0.55 else { return }
+                        onBegin()
+                        onPoint(value.location)
+                    }
+                    .onEnded { _ in
+                        if selecting { onEnd() }
+                    }
+            )
+            // Before selection mode, long-press then drag is the discoverable entry gesture.
+            .simultaneousGesture(
+                LongPressGesture(minimumDuration: 0.3)
+                    .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named("grid")))
+                    .onChanged { value in
+                        guard !selecting else { return }
+                        if case .second(true, let drag) = value {
+                            onEnterSelection()
+                            onBegin()
+                            if let point = drag?.location { onPoint(point) }
+                        }
+                    }
+                    .onEnded { _ in onEnd() }
+            )
+    }
+}
+
 struct GridPage: View {
     let filter: MediaFilter
     let sections: [SectionData]
@@ -1365,9 +1633,13 @@ struct GridPage: View {
     let onOpen: (MediaItem, [MediaItem]) -> Void
     let onRefresh: () async -> Void
     let onAutoSelectDuplicates: () -> Void
+    let onScrollDirection: (Bool) -> Void
 
     @State private var store = FrameStore()
     @State private var dragAdds: Bool?
+    @State private var contentHeight: CGFloat = 1
+    @State private var scrollOffset: CGFloat = 0
+    @State private var lastScrollOffset: CGFloat?
 
     private let columns = [GridItem(.adaptive(minimum: 110), spacing: 2)]
 
@@ -1380,67 +1652,123 @@ struct GridPage: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 0) {
-                Text(summary)
-                    .font(.footnote).foregroundStyle(.secondary)
-                    .padding(.bottom, 6)
+        GeometryReader { viewport in
+            ScrollViewReader { scrollProxy in
+                ScrollView {
+                    VStack(spacing: 0) {
+                        GeometryReader { proxy in
+                            Color.clear.preference(
+                                key: GridScrollOffsetPreferenceKey.self,
+                                value: proxy.frame(in: .named("gridScroll")).minY
+                            )
+                        }
+                        .frame(height: 0)
 
-                if filter == .blurry || filter == .duplicates { analysisBanner }
-                if filter == .duplicates && !model.dupGroups.isEmpty {
-                    Button {
-                        onAutoSelectDuplicates()
-                    } label: {
-                        Label("Auto-select extras (keeps the largest of each group)",
-                              systemImage: "checkmark.circle")
-                            .font(.footnote.weight(.semibold))
-                    }
-                    .padding(.bottom, 8)
-                }
+                        Text(summary)
+                            .font(.footnote).foregroundStyle(.secondary)
+                            .padding(.bottom, 6)
 
-                if flat.isEmpty {
-                    emptyState.padding(.top, 60)
-                } else {
-                    LazyVGrid(columns: columns, spacing: 2) {
-                        ForEach(sections) { sec in
-                            Section {
-                                ForEach(sec.items) { item in
-                                    cell(item)
-                                }
-                            } header: {
-                                if let t = sec.title {
-                                    Text(t)
-                                        .font(.footnote.weight(.semibold))
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .padding(.horizontal, 8).padding(.vertical, 6)
-                                        .background(Color.gray.opacity(0.12))
-                                }
+                        if filter == .blurry || filter == .duplicates { analysisBanner }
+                        if filter == .duplicates && !model.dupGroups.isEmpty {
+                            Button {
+                                onAutoSelectDuplicates()
+                            } label: {
+                                Label("Auto-select extras (keeps the largest of each group)",
+                                      systemImage: "checkmark.circle")
+                                    .font(.footnote.weight(.semibold))
+                                    .padding(.horizontal, 14).padding(.vertical, 9)
+                                    .liquidGlass(in: Capsule(), interactive: true)
                             }
+                            .buttonStyle(.plain)
+                            .padding(.bottom, 8)
+                        }
+
+                        if flat.isEmpty {
+                            emptyState.padding(.top, 60)
+                        } else {
+                            gridContent
                         }
                     }
-                    .coordinateSpace(name: "grid")
-                    .onPreferenceChange(FramePref.self) { store.frames = $0 }
-                    // Long-press, then drag across tiles to select many at once.
-                    .simultaneousGesture(
-                        LongPressGesture(minimumDuration: 0.3)
-                            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named("grid")))
-                            .onChanged { value in
-                                if case .second(true, let drag) = value {
-                                    if !selecting { selecting = true }
-                                    dragSelecting = true
-                                    if let p = drag?.location { applyDrag(at: p) }
-                                }
-                            }
-                            .onEnded { _ in
-                                dragSelecting = false
-                                dragAdds = nil
-                            }
-                    )
+                    .background(GeometryReader { proxy in
+                        Color.clear.preference(key: GridContentHeightPreferenceKey.self,
+                                                value: proxy.size.height)
+                    })
+                }
+                .coordinateSpace(name: "gridScroll")
+                .scrollIndicators(.hidden)
+                .overlay(alignment: .trailing) {
+                    if contentHeight > viewport.size.height + 24 {
+                        DraggableScrollBar(
+                            viewportHeight: viewport.size.height,
+                            contentHeight: contentHeight,
+                            offset: scrollOffset
+                        ) { progress in
+                            guard !flat.isEmpty else { return }
+                            let index = min(max(Int((CGFloat(flat.count - 1) * progress).rounded()), 0), flat.count - 1)
+                            scrollProxy.scrollTo(flat[index].id, anchor: .top)
+                        }
+                        .padding(.trailing, 1)
+                    }
+                }
+                .onPreferenceChange(GridContentHeightPreferenceKey.self) { contentHeight = max($0, 1) }
+                .onPreferenceChange(GridScrollOffsetPreferenceKey.self, perform: updateScrollOffset)
+                .scrollDisabled(dragSelecting)
+                .refreshable { await onRefresh() }
+            }
+        }
+    }
+
+    private var gridContent: some View {
+        LazyVGrid(columns: columns, spacing: 2) {
+            ForEach(sections) { sec in
+                Section {
+                    ForEach(sec.items) { item in
+                        cell(item)
+                    }
+                } header: {
+                    if let t = sec.title {
+                        Text(t)
+                            .font(.footnote.weight(.semibold))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 10).padding(.vertical, 8)
+                            .liquidGlass(in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    }
                 }
             }
         }
-        .scrollDisabled(dragSelecting)
-        .refreshable { await onRefresh() }
+        .coordinateSpace(name: "grid")
+        .onPreferenceChange(FramePref.self) { store.frames = $0 }
+        .onChange(of: dragSelecting) { _, isActive in
+            if !isActive { dragAdds = nil }
+        }
+        .background {
+            // Gesture handling is separated below using the selection-mode modifier.
+            Color.clear
+        }
+        .modifier(GridSelectionGesture(
+            selecting: selecting,
+            onBegin: { dragSelecting = true },
+            onPoint: { applyDrag(at: $0) },
+            onEnd: { dragSelecting = false; dragAdds = nil },
+            onEnterSelection: { selecting = true }
+        ))
+    }
+
+    private func updateScrollOffset(_ newOffset: CGFloat) {
+        scrollOffset = newOffset
+        guard let previous = lastScrollOffset else {
+            lastScrollOffset = newOffset
+            return
+        }
+        let delta = newOffset - previous
+        lastScrollOffset = newOffset
+        guard abs(delta) > 5 else { return }
+
+        if delta < 0 {
+            onScrollDirection(true)
+        } else if delta > 0 {
+            onScrollDirection(false)
+        }
     }
 
     private var banner: (running: Bool, done: Int, total: Int) {
@@ -1526,9 +1854,8 @@ struct Cell: View {
                         .font(.caption2.bold())
                 }
                 .padding(.horizontal, 5).padding(.vertical, 2)
-                .background(Color.black.opacity(0.6))
-                .foregroundStyle(.white)
-                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .foregroundStyle(.primary)
+                .liquidGlass(in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 .padding(4)
             }
             .overlay(alignment: .topLeading) {
@@ -1536,9 +1863,8 @@ struct Cell: View {
                     Text("LIVE")
                         .font(.system(size: 9, weight: .bold))
                         .padding(.horizontal, 4).padding(.vertical, 2)
-                        .background(Color.yellow)
-                        .foregroundStyle(.black)
-                        .clipShape(RoundedRectangle(cornerRadius: 3))
+                        .foregroundStyle(.primary)
+                        .liquidGlass(in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                         .padding(4)
                 }
             }
@@ -1547,9 +1873,8 @@ struct Cell: View {
                     Text(tag)
                         .font(.system(size: 9, weight: .bold))
                         .padding(.horizontal, 5).padding(.vertical, 2)
-                        .background(Color.orange)
-                        .foregroundStyle(.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                        .foregroundStyle(.primary)
+                        .liquidGlass(in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                         .padding(4)
                 }
                 if item.isVideo {
@@ -1589,12 +1914,12 @@ struct Thumbnail: View {
         .onAppear {
             guard image == nil else { return }
             let opts = PHImageRequestOptions()
-            opts.deliveryMode = .opportunistic
-            opts.resizeMode = .fast
-            opts.isNetworkAccessAllowed = false
+            opts.deliveryMode = .highQualityFormat
+            opts.resizeMode = .exact
+            opts.isNetworkAccessAllowed = SizeMode.allowDownloads
             requestID = PHImageManager.default().requestImage(
                 for: asset,
-                targetSize: CGSize(width: 240, height: 240),
+                targetSize: CGSize(width: 600, height: 600),
                 contentMode: .aspectFill,
                 options: opts
             ) { img, _ in
@@ -1717,7 +2042,8 @@ struct PreviewView: View {
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 16).padding(.vertical, 8)
-        .background(Color.black.opacity(0.45))
+        .liquidGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .padding(.horizontal, 10).padding(.top, 6)
     }
 
     private var bottomPanel: some View {
@@ -1761,7 +2087,8 @@ struct PreviewView: View {
             }
         }
         .padding(.horizontal, 16).padding(.top, 10).padding(.bottom, 8)
-        .background(Color.black.opacity(0.6))
+        .liquidGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .padding(.horizontal, 8).padding(.bottom, 6)
     }
 
     private func actionButton(_ title: String, _ icon: String, _ bg: Color, _ action: @escaping () -> Void) -> some View {
@@ -1770,7 +2097,7 @@ struct PreviewView: View {
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 16).padding(.vertical, 10)
-                .background(bg, in: Capsule())
+                .liquidGlass(in: Capsule(), tint: bg.opacity(0.16), interactive: true)
         }
     }
 
@@ -1880,11 +2207,12 @@ struct StillView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
             let opts = PHImageRequestOptions()
-            opts.deliveryMode = .opportunistic
+            opts.deliveryMode = .highQualityFormat
+            opts.resizeMode = .exact
             opts.isNetworkAccessAllowed = SizeMode.allowDownloads
             PHImageManager.default().requestImage(
                 for: asset,
-                targetSize: CGSize(width: 1600, height: 1600),
+                targetSize: CGSize(width: 2048, height: 2048),
                 contentMode: .aspectFit,
                 options: opts
             ) { img, _ in
