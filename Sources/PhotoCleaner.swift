@@ -128,8 +128,10 @@ struct ToastLayer: ViewModifier {
                     Text(t)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
                         .padding(.horizontal, 16).padding(.vertical, 10)
-                        .background(Color.black.opacity(0.88), in: Capsule())
+                        .background(Color.black.opacity(0.88), in: RoundedRectangle(cornerRadius: 20))
+                        .padding(.horizontal, 12)
                         .padding(.top, 8)
                         .transition(.move(edge: .top).combined(with: .opacity))
                 }
@@ -287,6 +289,227 @@ enum DuplicateFinder {
     }
 }
 
+// MARK: - Editing tools (compress screenshots, Live Photo -> still / video)
+
+enum EditKind { case compress, liveStill, liveVideo, liveBoth }
+
+struct EditRequest {
+    var items: [MediaItem]
+    var kind: EditKind?          // nil = Live Photo menu still has to be answered
+}
+
+struct EditOutcome {
+    var newBytes: Int64 = 0
+    var usedFrame = false
+}
+
+enum MediaEditor {
+    static func resources(_ asset: PHAsset) -> (still: PHAssetResource?, video: PHAssetResource?) {
+        let rs = PHAssetResource.assetResources(for: asset)
+        let still = rs.first { $0.type == .fullSizePhoto } ?? rs.first { $0.type == .photo }
+        let video = rs.first { $0.type == .fullSizePairedVideo } ?? rs.first { $0.type == .pairedVideo }
+        return (still, video)
+    }
+
+    static func readData(_ res: PHAssetResource) async -> Data? {
+        await withCheckedContinuation { cont in
+            var buf = Data()
+            let o = PHAssetResourceRequestOptions()
+            o.isNetworkAccessAllowed = SizeMode.allowDownloads
+            PHAssetResourceManager.default().requestData(
+                for: res, options: o,
+                dataReceivedHandler: { buf.append($0) },
+                completionHandler: { err in cont.resume(returning: err == nil ? buf : nil) }
+            )
+        }
+    }
+
+    static func writeFile(_ res: PHAssetResource, to url: URL) async -> Bool {
+        await withCheckedContinuation { cont in
+            let o = PHAssetResourceRequestOptions()
+            o.isNetworkAccessAllowed = SizeMode.allowDownloads
+            PHAssetResourceManager.default().writeData(for: res, toFile: url, options: o) { err in
+                cont.resume(returning: err == nil)
+            }
+        }
+    }
+
+    static func encodeHEIC(_ cg: CGImage, quality: CGFloat, orientation: UInt32?) -> Data? {
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, "public.heic" as CFString, 1, nil) else { return nil }
+        var opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+        if let orientation { opts[kCGImagePropertyOrientation] = orientation }
+        CGImageDestinationAddImage(dest, cg, opts as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return data as Data
+    }
+
+    static func saveNewPhoto(_ data: Data, uti: String, like asset: PHAsset) async -> Bool {
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                let req = PHAssetCreationRequest.forAsset()
+                let o = PHAssetResourceCreationOptions()
+                o.uniformTypeIdentifier = uti
+                req.addResource(with: .photo, data: data, options: o)
+                req.creationDate = asset.creationDate
+                req.location = asset.location
+                req.isFavorite = asset.isFavorite
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    static func process(kind: EditKind, asset: PHAsset) async -> EditOutcome? {
+        switch kind {
+        case .compress: return await compress(asset)
+        case .liveStill: return await liveStill(asset)
+        case .liveVideo: return await liveVideo(asset)
+        case .liveBoth:
+            guard let v = await liveVideo(asset) else { return nil }
+            guard let s = await liveStill(asset) else { return nil }
+            return EditOutcome(newBytes: v.newBytes + s.newBytes, usedFrame: s.usedFrame)
+        }
+    }
+
+    /// Screenshot (usually PNG) -> compressed HEIC copy, same pixels and colour space.
+    static func compress(_ asset: PHAsset) async -> EditOutcome? {
+        let rs = PHAssetResource.assetResources(for: asset)
+        guard let res = rs.first(where: { $0.type == .fullSizePhoto }) ?? rs.first(where: { $0.type == .photo }),
+              let data = await readData(res),
+              let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+        let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+        let orientation = props?[kCGImagePropertyOrientation] as? UInt32
+        guard let heic = encodeHEIC(cg, quality: 0.75, orientation: orientation),
+              heic.count < data.count else { return nil }           // skip if it wouldn't be smaller
+        guard await saveNewPhoto(heic, uti: "public.heic", like: asset) else { return nil }
+        return EditOutcome(newBytes: Int64(heic.count))
+    }
+
+    /// Live Photo -> normal photo. Picks the sharpest moment; keeps the original still unless a video
+    /// frame is clearly sharper (video frames have lower resolution than the still).
+    static func liveStill(_ asset: PHAsset) async -> EditOutcome? {
+        let (stillRes, videoRes) = resources(asset)
+        guard let stillRes, let stillData = await readData(stillRes) else { return nil }
+        let stillUTI = stillRes.uniformTypeIdentifier
+
+        func keepOriginal() async -> EditOutcome? {
+            guard await saveNewPhoto(stillData, uti: stillUTI, like: asset) else { return nil }
+            return EditOutcome(newBytes: Int64(stillData.count))
+        }
+
+        guard let videoRes else { return await keepOriginal() }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("live-\(UUID().uuidString).mov")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        guard await writeFile(videoRes, to: tmp) else { return await keepOriginal() }
+
+        let vAsset = AVURLAsset(url: tmp)
+        guard let dur = try? await vAsset.load(.duration), dur.seconds > 0 else { return await keepOriginal() }
+        let secs = dur.seconds
+
+        // Score the original still.
+        var stillScore: Float = 0
+        if let src = CGImageSourceCreateWithData(stillData as CFData, nil) {
+            let topts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 1024
+            ]
+            if let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, topts as CFDictionary) {
+                stillScore = sharpness(thumb)
+            }
+        }
+
+        // Score ~20 frames across the clip (slight preference for the middle, where the still was taken).
+        let gen = AVAssetImageGenerator(asset: vAsset)
+        gen.appliesPreferredTrackTransform = true
+        gen.maximumSize = CGSize(width: 1024, height: 1024)
+        let tol = CMTime(seconds: 0.03, preferredTimescale: 600)
+        gen.requestedTimeToleranceBefore = tol
+        gen.requestedTimeToleranceAfter = tol
+        var best: (score: Float, time: Double)?
+        let n = 20
+        for i in 0..<n {
+            let t = secs * (Double(i) + 0.5) / Double(n)
+            guard let r = try? await gen.image(at: CMTime(seconds: t, preferredTimescale: 600)) else { continue }
+            let centre = 1 - 0.15 * abs(t - secs / 2) / (secs / 2)
+            let score = sharpness(r.image) * Float(centre)
+            if best == nil || score > best!.score { best = (score, t) }
+        }
+
+        if let b = best, b.score > stillScore * 1.2 {
+            let full = AVAssetImageGenerator(asset: vAsset)
+            full.appliesPreferredTrackTransform = true
+            full.requestedTimeToleranceBefore = tol
+            full.requestedTimeToleranceAfter = tol
+            if let r = try? await full.image(at: CMTime(seconds: b.time, preferredTimescale: 600)),
+               let heic = encodeHEIC(r.image, quality: 0.9, orientation: nil),
+               await saveNewPhoto(heic, uti: "public.heic", like: asset) {
+                return EditOutcome(newBytes: Int64(heic.count), usedFrame: true)
+            }
+        }
+        return await keepOriginal()
+    }
+
+    /// Save the Live Photo's inner video as a normal video.
+    static func liveVideo(_ asset: PHAsset) async -> EditOutcome? {
+        guard let videoRes = resources(asset).video else { return nil }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let name = videoRes.originalFilename.isEmpty ? "live.mov" : videoRes.originalFilename
+        let url = dir.appendingPathComponent(name)
+        guard await writeFile(videoRes, to: url) else { return nil }
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? videoRes.sizeBytes
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                let req = PHAssetCreationRequest.forAsset()
+                let o = PHAssetResourceCreationOptions()
+                o.shouldMoveFile = true
+                req.addResource(with: .video, fileURL: url, options: o)
+                req.creationDate = asset.creationDate
+                req.location = asset.location
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: dir)
+            return nil
+        }
+        return EditOutcome(newBytes: size)
+    }
+
+    /// Laplacian variance at ~512 px, so frames and the still are compared on the same scale.
+    static func sharpness(_ cg: CGImage) -> Float {
+        let w0 = Double(cg.width), h0 = Double(cg.height)
+        let scale = 512.0 / max(w0, h0)
+        let w = max(Int(w0 * scale), 16), h = max(Int(h0 * scale), 16)
+        var buf = [UInt8](repeating: 0, count: w * h)
+        let ok = buf.withUnsafeMutableBytes { p -> Bool in
+            guard let ctx = CGContext(
+                data: p.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue
+            ) else { return false }
+            ctx.interpolationQuality = .high
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        guard ok else { return 0 }
+        var sum = 0.0, sumSq = 0.0, n = 0.0
+        buf.withUnsafeBufferPointer { p in
+            for y in 1..<(h - 1) {
+                for x in 1..<(w - 1) {
+                    let i = y * w + x
+                    let v = 4 * Int(p[i]) - Int(p[i - 1]) - Int(p[i + 1]) - Int(p[i - w]) - Int(p[i + w])
+                    let d = Double(v)
+                    sum += d; sumSq += d * d; n += 1
+                }
+            }
+        }
+        let mean = sum / n
+        return Float(sumSq / n - mean * mean)
+    }
+}
+
 // MARK: - Library model
 
 @MainActor
@@ -303,6 +526,7 @@ final class LibraryModel: ObservableObject {
     @Published var progress = 0.0
     @Published var denied = false
     @Published var pendingCount = 0
+    @Published var busyText: String?
 
     @Published var analyzing = false
     @Published var analysisDone = 0
@@ -563,6 +787,70 @@ final class LibraryModel: ObservableObject {
         }
     }
 
+    // MARK: Edit (compress screenshots / convert Live Photos)
+
+    /// Runs the edit on each item, optionally deletes the originals afterwards.
+    /// Returns a short summary for the toast and the ids that were deleted.
+    func performEdit(kind: EditKind, items: [MediaItem], deleteOriginals: Bool) async -> (String, Set<String>) {
+        let todo = items.filter { kind == .compress ? $0.isScreenshot : $0.isLive }
+        guard !todo.isEmpty else { return ("Nothing to do for the selected items", []) }
+
+        var okIDs = Set<String>()
+        var failed = 0
+        var origBytes: Int64 = 0
+        var newBytes: Int64 = 0
+        var frames = 0
+
+        for (i, it) in todo.enumerated() {
+            busyText = "Working… \(i + 1)/\(todo.count)"
+            let asset = it.asset
+            let r = await Task.detached(priority: .userInitiated) {
+                await MediaEditor.process(kind: kind, asset: asset)
+            }.value
+            if let r {
+                okIDs.insert(it.id)
+                origBytes += it.size
+                newBytes += r.newBytes
+                if r.usedFrame { frames += 1 }
+            } else {
+                failed += 1
+            }
+        }
+
+        if !okIDs.isEmpty {
+            busyText = "Updating…"
+            await refresh(.incremental)         // measure the newly saved copies
+        }
+
+        var deleted = Set<String>()
+        if deleteOriginals && !okIDs.isEmpty {
+            if await delete(ids: okIDs) != nil { deleted = okIDs }
+        }
+        busyText = nil
+
+        let n = okIDs.count
+        let saved = max(origBytes - newBytes, 0)
+        var msg: String
+        switch kind {
+        case .compress:
+            msg = deleted.isEmpty
+                ? "Saved \(n) compressed copies · delete originals to free ≈\(formatBytes(saved))"
+                : "Compressed \(n) · freed ≈\(formatBytes(saved))"
+        case .liveStill:
+            msg = deleted.isEmpty
+                ? "Saved \(n) normal photos · delete originals to free ≈\(formatBytes(saved))"
+                : "Converted \(n) to normal photos · freed ≈\(formatBytes(saved))"
+        case .liveVideo:
+            msg = deleted.isEmpty ? "Saved \(n) videos" : "Saved \(n) videos · originals deleted"
+        case .liveBoth:
+            msg = deleted.isEmpty ? "Saved \(n) photos + videos" : "Saved \(n) photos + videos · originals deleted"
+        }
+        if frames > 0 { msg += " · \(frames) from a sharper video frame" }
+        if failed > 0 { msg += " · \(failed) skipped" }
+        if okIDs.isEmpty { msg = "Nothing saved · \(failed) skipped (iCloud-only, unreadable, or already small)" }
+        return (msg, deleted)
+    }
+
     // MARK: Delete
 
     /// Returns freed bytes, or nil if the user declined the system prompt / it failed.
@@ -611,6 +899,96 @@ struct PreviewRequest: Identifiable {
     let index: Int
 }
 
+// MARK: - Edit dialogs + busy overlay
+
+struct EditActions: ViewModifier {
+    @ObservedObject var model: LibraryModel
+    @ObservedObject var toaster: Toaster
+    @Binding var request: EditRequest?
+    let onFinished: (Set<String>) -> Void
+
+    @State private var chosen: EditKind?
+
+    private var stage1: Binding<Bool> {
+        Binding(
+            get: { request != nil && request?.kind == nil && chosen == nil },
+            set: { if !$0, chosen == nil, request?.kind == nil { request = nil } }
+        )
+    }
+
+    private var stage2: Binding<Bool> {
+        Binding(get: { request?.kind != nil }, set: { if !$0 { request = nil } })
+    }
+
+    private func choose(_ k: EditKind) {
+        chosen = k
+        // Let the first dialog finish dismissing before showing the second.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            request?.kind = k
+            chosen = nil
+        }
+    }
+
+    private func run(deleteOriginals: Bool) {
+        guard let req = request, let kind = req.kind else { return }
+        request = nil
+        Task {
+            let (msg, deleted) = await model.performEdit(kind: kind, items: req.items, deleteOriginals: deleteOriginals)
+            toaster.show(msg)
+            onFinished(deleted)
+        }
+    }
+
+    private var stage2Message: String {
+        switch request?.kind {
+        case .compress:
+            return "A compressed HEIC copy is saved first (same pixels, usually much smaller than PNG). Deleting the originals is what actually frees the space."
+        case .liveVideo:
+            return "Deleting the originals also removes their still photos."
+        default:
+            return "The new copy is saved first. Deleting the originals is what actually frees the space."
+        }
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .confirmationDialog("Live Photo options", isPresented: stage1, titleVisibility: .visible) {
+                Button("Convert to normal photo (best shot)") { choose(.liveStill) }
+                Button("Save the inside video as a video") { choose(.liveVideo) }
+                Button("Both: normal photo + video") { choose(.liveBoth) }
+                Button("Cancel", role: .cancel) { request = nil }
+            } message: {
+                Text("A Live Photo is a still plus a ~3 s video. “Best shot” keeps the original still unless a video frame is clearly sharper (video frames have lower resolution).")
+            }
+            .background(
+                Color.clear.confirmationDialog(
+                    "Original \(request?.items.count ?? 0) item(s)?",
+                    isPresented: stage2,
+                    titleVisibility: .visible
+                ) {
+                    Button("Keep originals") { run(deleteOriginals: false) }
+                    Button("Delete originals", role: .destructive) { run(deleteOriginals: true) }
+                    Button("Cancel", role: .cancel) { request = nil }
+                } message: {
+                    Text(stage2Message)
+                }
+            )
+            .overlay {
+                if let t = model.busyText {
+                    ZStack {
+                        Color.black.opacity(0.45).ignoresSafeArea()
+                        VStack(spacing: 10) {
+                            ProgressView().tint(.white)
+                            Text(t).font(.footnote).foregroundStyle(.white)
+                        }
+                        .padding(20)
+                        .background(Color.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 14))
+                    }
+                }
+            }
+    }
+}
+
 // MARK: - Main view
 
 struct ContentView: View {
@@ -633,6 +1011,7 @@ struct ContentView: View {
     @State private var dragSelecting = false
     @State private var preview: PreviewRequest?
     @State private var showSettings = false
+    @State private var editRequest: EditRequest?
 
     private var current: MediaFilter { pageID ?? .all }
 
@@ -754,6 +1133,8 @@ struct ContentView: View {
             }
         }
         .toastLayer(toaster)
+        .modifier(EditActions(model: model, toaster: toaster, request: $editRequest,
+                              onFinished: { _ in selection.removeAll(); selecting = false }))
     }
 
     // MARK: Chips + pager
@@ -849,6 +1230,23 @@ struct ContentView: View {
                 selection = Set(sections(for: current).flatMap(\.items).map(\.id))
             }
             Spacer()
+            Menu {
+                Button {
+                    startCompress()
+                } label: {
+                    Label("Compress screenshots (HEIC)…", systemImage: "arrow.down.right.and.arrow.up.left")
+                }
+                Button {
+                    startLive()
+                } label: {
+                    Label("Live Photos: video / normal photo…", systemImage: "livephoto")
+                }
+            } label: {
+                Label("Edit", systemImage: "wand.and.stars")
+                    .font(.body.weight(.semibold))
+            }
+            .disabled(selection.isEmpty)
+            Spacer()
             Button(role: .destructive) {
                 deleteSelected()
             } label: {
@@ -859,6 +1257,23 @@ struct ContentView: View {
         }
         .padding(.horizontal).padding(.vertical, 12)
         .background(.bar)
+    }
+
+    private func selectedItems() -> [MediaItem] {
+        let ids = selection
+        return model.items.filter { ids.contains($0.id) }
+    }
+
+    private func startCompress() {
+        let shots = selectedItems().filter { $0.isScreenshot }
+        if shots.isEmpty { toaster.show("Select some screenshots first") }
+        else { editRequest = EditRequest(items: shots, kind: .compress) }
+    }
+
+    private func startLive() {
+        let lives = selectedItems().filter { $0.isLive }
+        if lives.isEmpty { toaster.show("Select some Live Photos first") }
+        else { editRequest = EditRequest(items: lives, kind: nil) }
     }
 
     private func autoSelectDuplicates() {
@@ -1132,6 +1547,7 @@ struct PreviewView: View {
     @State private var index: Int
     @State private var dragY: CGFloat = 0
     @State private var zoom: CGFloat = 1
+    @State private var editRequest: EditRequest?
     @State private var parts: [Part] = []
     @Environment(\.dismiss) private var dismiss
 
@@ -1160,6 +1576,11 @@ struct PreviewView: View {
         .overlay(alignment: .bottom) { bottomPanel }
         .toastLayer(toaster)
         .onChange(of: current?.id) { _, _ in zoom = 1 }
+        .modifier(EditActions(model: model, toaster: toaster, request: $editRequest, onFinished: { deleted in
+            guard !deleted.isEmpty else { return }
+            list.removeAll { deleted.contains($0.id) }
+            if list.isEmpty { dismiss() } else { index = min(index, list.count - 1) }
+        }))
         .task(id: current?.id) {
             if let c = current { parts = LibraryModel.breakdown(of: c.asset) } else { parts = [] }
         }
@@ -1257,6 +1678,17 @@ struct PreviewView: View {
                 Spacer()
                 actionButton("Photos", "photo.on.rectangle", .white.opacity(0.18)) { openPhotos() }
                 Spacer()
+                if let item = current, item.isScreenshot {
+                    actionButton("Compress", "arrow.down.right.and.arrow.up.left", .blue.opacity(0.8)) {
+                        editRequest = EditRequest(items: [item], kind: .compress)
+                    }
+                    Spacer()
+                } else if let item = current, item.isLive {
+                    actionButton("Live", "livephoto", .blue.opacity(0.8)) {
+                        editRequest = EditRequest(items: [item], kind: nil)
+                    }
+                    Spacer()
+                }
                 actionButton("Delete", "trash", .red.opacity(0.85)) { deleteCurrent() }
             }
         }
