@@ -459,7 +459,13 @@ enum MediaEditor {
         guard await writeFile(videoResource, to: url) else { return nil }
 
         let video = AVURLAsset(url: url)
-        let duration = CMTimeGetSeconds(video.duration)
+        let durationTime: CMTime
+        do {
+            durationTime = try await video.load(.duration)
+        } catch {
+            return nil
+        }
+        let duration = CMTimeGetSeconds(durationTime)
         guard duration.isFinite, duration > 0.15 else { return nil }
 
         let generator = AVAssetImageGenerator(asset: video)
@@ -1295,7 +1301,7 @@ struct ContentView: View {
                 if new == .blurry || new == .duplicates {
                     jobDebounce = Task {
                         try? await Task.sleep(for: .seconds(1))
-                        if !Task.isCancelled { await model.requestJob("blur") }
+                        if !Task.isCancelled { model.requestJob("blur") }
                     }
                 }
             }
@@ -1519,7 +1525,6 @@ struct FramePref: PreferenceKey {
     }
 }
 
-final class FrameStore { var frames: [String: CGRect] = [:] }
 
 struct GridScrollOffsetPreferenceKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
@@ -1584,6 +1589,7 @@ struct DraggableScrollBar: View {
 /// long-press-then-drag enters selection without changing ordinary scrolling.
 struct GridSelectionGesture: ViewModifier {
     let selecting: Bool
+    let itemFrames: [String: CGRect]
     let onBegin: () -> Void
     let onPoint: (CGPoint) -> Void
     let onEnd: () -> Void
@@ -1597,7 +1603,7 @@ struct GridSelectionGesture: ViewModifier {
                 DragGesture(minimumDistance: 8, coordinateSpace: .named("grid"))
                     .onChanged { value in
                         guard selecting,
-                              store.frames.values.contains(where: { $0.contains(value.startLocation) }),
+                              itemFrames.values.contains(where: { $0.contains(value.startLocation) }),
                               abs(value.translation.width) >= abs(value.translation.height) * 0.55 else { return }
                         onBegin()
                         onPoint(value.location)
@@ -1635,7 +1641,7 @@ struct GridPage: View {
     let onAutoSelectDuplicates: () -> Void
     let onScrollDirection: (Bool) -> Void
 
-    @State private var store = FrameStore()
+    @State private var itemFrames: [String: CGRect] = [:]
     @State private var dragAdds: Bool?
     @State private var contentHeight: CGFloat = 1
     @State private var scrollOffset: CGFloat = 0
@@ -1737,7 +1743,7 @@ struct GridPage: View {
             }
         }
         .coordinateSpace(name: "grid")
-        .onPreferenceChange(FramePref.self) { store.frames = $0 }
+        .onPreferenceChange(FramePref.self) { itemFrames = $0 }
         .onChange(of: dragSelecting) { _, isActive in
             if !isActive { dragAdds = nil }
         }
@@ -1747,6 +1753,7 @@ struct GridPage: View {
         }
         .modifier(GridSelectionGesture(
             selecting: selecting,
+            itemFrames: itemFrames,
             onBegin: { dragSelecting = true },
             onPoint: { applyDrag(at: $0) },
             onEnd: { dragSelecting = false; dragAdds = nil },
@@ -1795,7 +1802,7 @@ struct GridPage: View {
     }
 
     private func applyDrag(at point: CGPoint) {
-        guard let id = store.frames.first(where: { $0.value.contains(point) })?.key else { return }
+        guard let id = itemFrames.first(where: { $0.value.contains(point) })?.key else { return }
         if dragAdds == nil { dragAdds = !selection.contains(id) }
         if dragAdds == true { selection.insert(id) } else { selection.remove(id) }
     }
