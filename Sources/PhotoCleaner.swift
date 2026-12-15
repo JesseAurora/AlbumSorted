@@ -3,8 +3,6 @@ import Photos
 import PhotosUI
 import AVKit
 
-// Requires Xcode 26 / iOS 26 (Liquid Glass APIs).
-
 // MARK: - App
 
 @main
@@ -18,7 +16,6 @@ struct PhotoCleanerApp: App {
 
 enum MediaFilter: String, CaseIterable, Identifiable {
     case all = "All"
-    case photos = "Photos"          // normal pictures only (no Live, no screenshots, no videos)
     case videos = "Videos"
     case screenshots = "Screenshots"
     case live = "Live"
@@ -102,7 +99,7 @@ extension PHAssetResource {
     }
 }
 
-// MARK: - Toast (top glass banner, disappears after 3 s)
+// MARK: - Toast (top banner, disappears after 3 s)
 
 @MainActor
 final class Toaster: ObservableObject {
@@ -128,9 +125,10 @@ struct ToastLayer: ViewModifier {
                 if let t = toaster.text {
                     Text(t)
                         .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 16).padding(.vertical, 10)
-                        .glassEffect(.regular, in: .rect(cornerRadius: 20))
+                        .background(Color.black.opacity(0.88), in: RoundedRectangle(cornerRadius: 20))
                         .padding(.horizontal, 12)
                         .padding(.top, 8)
                         .transition(.move(edge: .top).combined(with: .opacity))
@@ -300,7 +298,7 @@ enum EditKind { case compress, liveStill, liveVideo, liveBoth }
 
 struct EditRequest {
     var items: [MediaItem]
-    var kind: EditKind?          // nil = Live Photo mode still has to be chosen in the dialog
+    var kind: EditKind?          // nil = Live Photo menu still has to be answered
 }
 
 struct EditOutcome {
@@ -887,97 +885,62 @@ struct PreviewRequest: Identifiable {
     let index: Int
 }
 
-// MARK: - Edit dialog (centered Liquid Glass card) + busy overlay
-
-struct EditDialog: View {
-    let initialKind: EditKind?          // nil = Live Photo: the mode is chosen inside this dialog
+struct EditOptionsView: View {
+    let kind: EditKind
     let count: Int
-    let onStart: (EditKind, Bool) -> Void
+    let onStart: (_ keepDate: Bool, _ deleteOriginals: Bool) -> Void
     let onCancel: () -> Void
 
-    @State private var kind: EditKind
-    @State private var deleteOriginals = true      // default = delete originals
-
-    init(initialKind: EditKind?, count: Int,
-         onStart: @escaping (EditKind, Bool) -> Void, onCancel: @escaping () -> Void) {
-        self.initialKind = initialKind
-        self.count = count
-        self.onStart = onStart
-        self.onCancel = onCancel
-        _kind = State(initialValue: initialKind ?? .liveStill)
-    }
+    @State private var deleteOriginals = false
 
     private var title: String {
         switch kind {
         case .compress: return "Compress \(count) screenshot\(count == 1 ? "" : "s") to HEIC"
-        case .liveStill: return "Convert \(count) Live Photo\(count == 1 ? "" : "s") to pictures"
-        case .liveVideo: return "Save video of \(count) Live Photo\(count == 1 ? "" : "s")"
+        case .liveStill: return "Convert \(count) Live Photo\(count == 1 ? "" : "s") to normal pictures"
+        case .liveVideo: return "Save the video of \(count) Live Photo\(count == 1 ? "" : "s")"
         case .liveBoth: return "Save picture + video for \(count) Live Photo\(count == 1 ? "" : "s")"
         }
     }
 
     private var note: String {
-        if !deleteOriginals { return "Originals stay untouched. Deleting them is what frees space." }
-        if kind == .liveVideo { return "Deleting the originals also removes their still pictures." }
-        return "Originals are deleted right after the new copies are saved. iOS asks you to confirm once."
+        if kind == .liveVideo && deleteOriginals { return "Deleting the originals also removes their still pictures." }
+        return deleteOriginals
+            ? "Originals are deleted after the new copies are saved. iOS will ask you to confirm."
+            : "Originals stay untouched. Deleting them is what actually frees space."
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 18) {
             Text(title).font(.headline)
 
-            if initialKind == nil {
-                GlassEffectContainer(spacing: 8) {
-                    VStack(spacing: 8) {
-                        option(.liveStill, "Convert to normal picture", "photo")
-                        option(.liveVideo, "Only video", "video")
-                        option(.liveBoth, "Picture + video (separate)", "photo.on.rectangle")
-                    }
-                }
-            }
-
             VStack(alignment: .leading, spacing: 6) {
+                Text("Originals").font(.subheadline.weight(.semibold))
                 Picker("Originals", selection: $deleteOriginals) {
-                    Text("Delete originals").tag(true)
-                    Text("Keep originals").tag(false)
+                    Text("Keep").tag(false)
+                    Text("Delete").tag(true)
                 }
                 .pickerStyle(.segmented)
                 Text(note).font(.footnote).foregroundStyle(.secondary)
             }
 
-            HStack(spacing: 12) {
+            HStack {
                 Button("Cancel", role: .cancel) { onCancel() }
-                    .buttonStyle(.glass)
                 Spacer()
-                Button { onStart(kind, deleteOriginals) } label: {
-                    Text(deleteOriginals ? "Save & delete" : "Save copies").bold()
+                Button {
+                    onStart(false, deleteOriginals)
+                } label: {
+                    Text(deleteOriginals ? "Save & delete originals" : "Save copies").bold()
                 }
-                .buttonStyle(.glassProminent)
+                .buttonStyle(.borderedProminent)
                 .tint(deleteOriginals ? .red : .accentColor)
             }
         }
         .padding(20)
-        .frame(maxWidth: 360)
-        .glassEffect(.regular, in: .rect(cornerRadius: 28))
-    }
-
-    private func option(_ k: EditKind, _ text: String, _ icon: String) -> some View {
-        Button { kind = k } label: {
-            HStack {
-                Image(systemName: icon).frame(width: 24)
-                Text(text)
-                Spacer()
-                if kind == k { Image(systemName: "checkmark.circle.fill") }
-            }
-            .padding(12)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .glassEffect(kind == k ? .regular.tint(Color.accentColor.opacity(0.35)).interactive()
-                               : .regular.interactive(),
-                     in: .rect(cornerRadius: 16))
+        .presentationDetents([.height(260)])
     }
 }
+
+// MARK: - Edit dialogs + busy overlay
 
 struct EditActions: ViewModifier {
     @ObservedObject var model: LibraryModel
@@ -985,13 +948,34 @@ struct EditActions: ViewModifier {
     @Binding var request: EditRequest?
     let onFinished: (Set<String>) -> Void
 
-    private func run(kind: EditKind, deleteOriginals: Bool) {
-        guard let req = request else { return }
+    @State private var chosen: EditKind?
+
+    private var stage1: Binding<Bool> {
+        Binding(
+            get: { request != nil && request?.kind == nil && chosen == nil },
+            set: { if !$0, chosen == nil, request?.kind == nil { request = nil } }
+        )
+    }
+
+    private var stage2: Binding<Bool> {
+        Binding(get: { request?.kind != nil }, set: { if !$0 { request = nil } })
+    }
+
+    private func choose(_ k: EditKind) {
+        chosen = k
+        // Let the first dialog finish dismissing before showing the second.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            request?.kind = k
+            chosen = nil
+        }
+    }
+
+    private func run(keepDate: Bool, deleteOriginals: Bool) {
+        guard let req = request, let kind = req.kind else { return }
         request = nil
         Task {
-            // keepDate: true so the new copies stay in their original place in the library
             let (msg, deleted) = await model.performEdit(kind: kind, items: req.items,
-                                                         keepDate: true, deleteOriginals: deleteOriginals)
+                                                         keepDate: keepDate, deleteOriginals: deleteOriginals)
             toaster.show(msg)
             onFinished(deleted)
         }
@@ -999,31 +983,35 @@ struct EditActions: ViewModifier {
 
     func body(content: Content) -> some View {
         content
+            .confirmationDialog("Live Editor", isPresented: stage1, titleVisibility: .visible) {
+                Button("Convert to normal picture") { choose(.liveStill) }
+                Button("Only video") { choose(.liveVideo) }
+                Button("Picture + video (separate)") { choose(.liveBoth) }
+                Button("Cancel", role: .cancel) { request = nil }
+            } message: {
+                Text("A normal picture keeps the current shot and is saved as HEIC.")
+            }
+            .sheet(isPresented: stage2) {
+                EditOptionsView(
+                    kind: request?.kind ?? .compress,
+                    count: request?.items.count ?? 0,
+                    onStart: { keepDate, del in run(keepDate: keepDate, deleteOriginals: del) },
+                    onCancel: { request = nil }
+                )
+            }
             .overlay {
-                if let req = request {
-                    ZStack {
-                        Color.black.opacity(0.35).ignoresSafeArea()
-                            .onTapGesture { request = nil }
-                        EditDialog(initialKind: req.kind, count: req.items.count,
-                                   onStart: { k, del in run(kind: k, deleteOriginals: del) },
-                                   onCancel: { request = nil })
-                            .padding(.horizontal, 24)
-                            .transition(.scale(scale: 0.92).combined(with: .opacity))
-                    }
-                }
                 if let t = model.busyText {
                     ZStack {
-                        Color.black.opacity(0.35).ignoresSafeArea()
+                        Color.black.opacity(0.45).ignoresSafeArea()
                         VStack(spacing: 10) {
-                            ProgressView()
-                            Text(t).font(.footnote)
+                            ProgressView().tint(.white)
+                            Text(t).font(.footnote).foregroundStyle(.white)
                         }
-                        .padding(22)
-                        .glassEffect(.regular, in: .rect(cornerRadius: 20))
+                        .padding(20)
+                        .background(Color.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 14))
                     }
                 }
             }
-            .animation(.spring(duration: 0.3), value: request != nil)
     }
 }
 
@@ -1051,7 +1039,6 @@ struct ContentView: View {
     @State private var showSettings = false
     @State private var editRequest: EditRequest?
     @State private var jobDebounce: Task<Void, Never>?
-    @State private var barsHidden = false
 
     private var current: MediaFilter { pageID ?? .all }
 
@@ -1080,7 +1067,6 @@ struct ContentView: View {
     private func include(_ it: MediaItem, _ f: MediaFilter) -> Bool {
         switch f {
         case .all: return true
-        case .photos: return !it.isVideo && !it.isScreenshot && !it.isLive
         case .videos: return it.isVideo
         case .screenshots: return it.isScreenshot
         case .live: return it.isLive
@@ -1131,10 +1117,7 @@ struct ContentView: View {
                     )
                 } else {
                     VStack(spacing: 0) {
-                        if !barsHidden || selecting {
-                            chipBar
-                                .transition(.move(edge: .top).combined(with: .opacity))
-                        }
+                        chipBar
                         if model.isLoading {
                             VStack(spacing: 3) {
                                 ProgressView(value: model.progress)
@@ -1154,13 +1137,11 @@ struct ContentView: View {
                         }
                         pager
                     }
-                    .animation(.snappy, value: barsHidden)
                 }
             }
             .navigationTitle("Photo Cleaner")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { toolbarContent }
-            .toolbarVisibility(barsHidden && !selecting ? .hidden : .visible, for: .navigationBar)
             .safeAreaInset(edge: .bottom) { if selecting { selectionBar } }
             .task { await model.refresh(.launch(autoRefresh: refreshOnLaunch)) }
             .onChange(of: scenePhase) { _, phase in
@@ -1169,7 +1150,6 @@ struct ContentView: View {
                 }
             }
             .onChange(of: pageID) { _, new in
-                withAnimation(.snappy) { barsHidden = false }
                 // Only start analysis once you stay on the tab (not while swiping past it).
                 jobDebounce?.cancel()
                 if new == .blurry || new == .duplicates {
@@ -1201,29 +1181,22 @@ struct ContentView: View {
     private var chipBar: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
-                GlassEffectContainer(spacing: 8) {
-                    HStack(spacing: 8) {
-                        ForEach(MediaFilter.allCases) { f in
-                            Button {
-                                withAnimation { pageID = f }
-                            } label: {
-                                Text(f.rawValue)
-                                    .font(.subheadline.weight(.medium))
-                                    .padding(.horizontal, 14).padding(.vertical, 8)
-                                    .foregroundStyle(current == f ? Color.white : Color.primary)
-                                    .glassEffect(
-                                        current == f
-                                            ? .regular.tint(Color.accentColor).interactive()
-                                            : .regular.interactive(),
-                                        in: Capsule()
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                            .id("chip-\(f.rawValue)")
+                HStack(spacing: 8) {
+                    ForEach(MediaFilter.allCases) { f in
+                        Button {
+                            withAnimation { pageID = f }
+                        } label: {
+                            Text(f.rawValue)
+                                .font(.subheadline.weight(.medium))
+                                .padding(.horizontal, 13).padding(.vertical, 7)
+                                .background(current == f ? Color.accentColor : Color.gray.opacity(0.18))
+                                .foregroundStyle(current == f ? Color.white : Color.primary)
+                                .clipShape(Capsule())
                         }
+                        .id("chip-\(f.rawValue)")
                     }
-                    .padding(.horizontal).padding(.vertical, 8)
                 }
+                .padding(.horizontal).padding(.vertical, 8)
             }
             .onChange(of: pageID) { _, new in
                 if let new { withAnimation { proxy.scrollTo("chip-\(new.rawValue)", anchor: .center) } }
@@ -1248,10 +1221,7 @@ struct ContentView: View {
                             }
                         },
                         onRefresh: { await model.refresh(.incremental) },
-                        onAutoSelectDuplicates: autoSelectDuplicates,
-                        onBarsHidden: { hide in
-                            if !selecting && barsHidden != hide { barsHidden = hide }
-                        }
+                        onAutoSelectDuplicates: autoSelectDuplicates
                     )
                     .containerRelativeFrame(.horizontal)
                     .id(f)
@@ -1261,8 +1231,7 @@ struct ContentView: View {
         }
         .scrollTargetBehavior(.paging)
         .scrollPosition(id: $pageID)
-        // While selecting, page swiping is off so a sideways drag can select tiles (use the chips to switch pages).
-        .scrollDisabled(dragSelecting || selecting)
+        .scrollDisabled(dragSelecting)
     }
 
     // MARK: Toolbar / selection bar
@@ -1335,13 +1304,10 @@ struct ContentView: View {
                 Label("\(selection.count) · \(formatBytes(selectedBytes))", systemImage: "trash")
                     .font(.body.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.7)
             }
-            .buttonStyle(.glassProminent)
-            .tint(.red)
             .disabled(selection.isEmpty)
         }
-        .padding(.horizontal, 16).padding(.vertical, 10)
-        .glassEffect(.regular, in: .rect(cornerRadius: 28))
-        .padding(.horizontal, 12).padding(.bottom, 6)
+        .padding(.horizontal).padding(.vertical, 12)
+        .background(.bar)
     }
 
     private func selectedItems() -> [MediaItem] {
@@ -1399,20 +1365,9 @@ struct GridPage: View {
     let onOpen: (MediaItem, [MediaItem]) -> Void
     let onRefresh: () async -> Void
     let onAutoSelectDuplicates: () -> Void
-    let onBarsHidden: (Bool) -> Void
 
     @State private var store = FrameStore()
     @State private var dragAdds: Bool?
-    @State private var swipeRejected = false
-
-    // scroll direction tracking (hide / show top bars)
-    @State private var lastY: CGFloat = 0
-    @State private var accum: CGFloat = 0
-
-    // custom scrubber (big scroll bar)
-    @State private var fraction = 0.0
-    @State private var scrubbing = false
-    @State private var scrubIndex = 0
 
     private let columns = [GridItem(.adaptive(minimum: 110), spacing: 2)]
 
@@ -1425,158 +1380,67 @@ struct GridPage: View {
     }
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                VStack(spacing: 0) {
-                    Text(summary)
-                        .font(.footnote).foregroundStyle(.secondary)
-                        .padding(.bottom, 6)
+        ScrollView {
+            VStack(spacing: 0) {
+                Text(summary)
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .padding(.bottom, 6)
 
-                    if filter == .blurry || filter == .duplicates { analysisBanner }
-                    if filter == .duplicates && !model.dupGroups.isEmpty {
-                        Button {
-                            onAutoSelectDuplicates()
-                        } label: {
-                            Label("Auto-select extras (keeps the largest of each group)",
-                                  systemImage: "checkmark.circle")
-                                .font(.footnote.weight(.semibold))
-                        }
-                        .buttonStyle(.glass)
-                        .padding(.bottom, 8)
+                if filter == .blurry || filter == .duplicates { analysisBanner }
+                if filter == .duplicates && !model.dupGroups.isEmpty {
+                    Button {
+                        onAutoSelectDuplicates()
+                    } label: {
+                        Label("Auto-select extras (keeps the largest of each group)",
+                              systemImage: "checkmark.circle")
+                            .font(.footnote.weight(.semibold))
                     }
+                    .padding(.bottom, 8)
+                }
 
-                    if flat.isEmpty {
-                        emptyState.padding(.top, 60)
-                    } else {
-                        LazyVGrid(columns: columns, spacing: 2) {
-                            ForEach(sections) { sec in
-                                Section {
-                                    ForEach(sec.items) { item in
-                                        cell(item)
-                                    }
-                                } header: {
-                                    if let t = sec.title {
-                                        Text(t)
-                                            .font(.footnote.weight(.semibold))
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                            .padding(.horizontal, 8).padding(.vertical, 6)
-                                            .background(.ultraThinMaterial)
-                                    }
+                if flat.isEmpty {
+                    emptyState.padding(.top, 60)
+                } else {
+                    LazyVGrid(columns: columns, spacing: 2) {
+                        ForEach(sections) { sec in
+                            Section {
+                                ForEach(sec.items) { item in
+                                    cell(item)
+                                }
+                            } header: {
+                                if let t = sec.title {
+                                    Text(t)
+                                        .font(.footnote.weight(.semibold))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(.horizontal, 8).padding(.vertical, 6)
+                                        .background(Color.gray.opacity(0.12))
                                 }
                             }
                         }
-                        .coordinateSpace(name: "grid")
-                        .onPreferenceChange(FramePref.self) { store.frames = $0 }
-                        // Long-press, then drag across tiles to select many at once.
-                        .simultaneousGesture(
-                            LongPressGesture(minimumDuration: 0.3)
-                                .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named("grid")))
-                                .onChanged { value in
-                                    if case .second(true, let drag) = value {
-                                        if !selecting { selecting = true }
-                                        dragSelecting = true
-                                        if let p = drag?.location { applyDrag(at: p) }
-                                    }
-                                }
-                                .onEnded { _ in
-                                    dragSelecting = false
-                                    dragAdds = nil
-                                }
-                        )
-                        // In select mode: swipe sideways across tiles to select (vertical drag still scrolls).
-                        .simultaneousGesture(swipeSelect)
                     }
-                }
-            }
-            .scrollIndicators(.hidden)
-            .scrollDisabled(dragSelecting)
-            .refreshable { await onRefresh() }
-            // Hide / show the top bars depending on scroll direction.
-            .onScrollGeometryChange(for: CGFloat.self) {
-                $0.contentOffset.y + $0.contentInsets.top
-            } action: { _, y in
-                let d = y - lastY
-                lastY = y
-                if y <= 4 { onBarsHidden(false); accum = 0; return }
-                if (d > 0) != (accum > 0) { accum = 0 }
-                accum += d
-                if accum > 40 { onBarsHidden(true) }
-                else if accum < -40 { onBarsHidden(false) }
-            }
-            // Scrubber position follows the scroll position.
-            .onScrollGeometryChange(for: Double.self) { g in
-                let range = g.contentSize.height + g.contentInsets.top + g.contentInsets.bottom - g.containerSize.height
-                return range > 0 ? Double((g.contentOffset.y + g.contentInsets.top) / range) : 0
-            } action: { _, f in
-                if !scrubbing { fraction = min(max(f, 0), 1) }
-            }
-            .overlay { if flat.count > 40 { scrubber(proxy) } }
-        }
-    }
-
-    // MARK: Swipe-to-select
-
-    private var swipeSelect: some Gesture {
-        DragGesture(minimumDistance: 10, coordinateSpace: .named("grid"))
-            .onChanged { v in
-                guard selecting, !swipeRejected else { return }
-                if !dragSelecting {
-                    if abs(v.translation.width) > abs(v.translation.height) {
-                        dragSelecting = true
-                        applyDrag(at: v.startLocation)
-                    } else {
-                        swipeRejected = true      // vertical = normal scrolling
-                        return
-                    }
-                }
-                applyDrag(at: v.location)
-            }
-            .onEnded { _ in
-                dragSelecting = false
-                dragAdds = nil
-                swipeRejected = false
-            }
-    }
-
-    // MARK: Big scroll bar
-
-    private func scrubber(_ proxy: ScrollViewProxy) -> some View {
-        GeometryReader { geo in
-            let h = geo.size.height
-            let hh: CGFloat = 44
-            ZStack(alignment: .topTrailing) {
-                if scrubbing {
-                    Text("\(scrubIndex + 1) / \(flat.count)")
-                        .font(.footnote.weight(.semibold))
-                        .padding(.horizontal, 12).padding(.vertical, 8)
-                        .glassEffect(.regular, in: Capsule())
-                        .offset(x: -44, y: (h - hh) * fraction + 6)
-                }
-                Capsule()
-                    .fill(Color.gray.opacity(scrubbing ? 0.9 : 0.55))
-                    .frame(width: scrubbing ? 16 : 5, height: hh)
-                    .animation(.snappy(duration: 0.2), value: scrubbing)
-                    .frame(width: 32, height: hh, alignment: .trailing)    // 32 pt touch area
-                    .contentShape(Rectangle())
-                    .padding(.trailing, 2)
-                    .offset(y: (h - hh) * fraction)
-                    .gesture(
-                        DragGesture(minimumDistance: 0, coordinateSpace: .named("scrub"))
-                            .onChanged { v in
-                                scrubbing = true
-                                let f = min(max((v.location.y - hh / 2) / max(h - hh, 1), 0), 1)
-                                fraction = f
-                                let items = flat
-                                guard !items.isEmpty else { return }
-                                scrubIndex = Int(f * Double(items.count - 1))
-                                proxy.scrollTo(items[scrubIndex].id, anchor: .top)
+                    .coordinateSpace(name: "grid")
+                    .onPreferenceChange(FramePref.self) { store.frames = $0 }
+                    // Long-press, then drag across tiles to select many at once.
+                    .simultaneousGesture(
+                        LongPressGesture(minimumDuration: 0.3)
+                            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named("grid")))
+                            .onChanged { value in
+                                if case .second(true, let drag) = value {
+                                    if !selecting { selecting = true }
+                                    dragSelecting = true
+                                    if let p = drag?.location { applyDrag(at: p) }
+                                }
                             }
-                            .onEnded { _ in scrubbing = false }
+                            .onEnded { _ in
+                                dragSelecting = false
+                                dragAdds = nil
+                            }
                     )
+                }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
         }
-        .coordinateSpace(name: "scrub")
+        .scrollDisabled(dragSelecting)
+        .refreshable { await onRefresh() }
     }
 
     private var banner: (running: Bool, done: Int, total: Int) {
@@ -1654,7 +1518,6 @@ struct Cell: View {
             .overlay(Thumbnail(asset: item.asset))
             .clipped()
             .overlay(alignment: .bottomLeading) {
-                // Material (not glass) here: hundreds of glass views in a grid would hurt scrolling.
                 HStack(spacing: 3) {
                     if item.local < item.total {
                         Image(systemName: "icloud").font(.system(size: 9))
@@ -1663,9 +1526,9 @@ struct Cell: View {
                         .font(.caption2.bold())
                 }
                 .padding(.horizontal, 5).padding(.vertical, 2)
+                .background(Color.black.opacity(0.6))
                 .foregroundStyle(.white)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 6))
-                .environment(\.colorScheme, .dark)
+                .clipShape(RoundedRectangle(cornerRadius: 4))
                 .padding(4)
             }
             .overlay(alignment: .topLeading) {
@@ -1716,7 +1579,6 @@ struct Thumbnail: View {
     let asset: PHAsset
     @State private var image: UIImage?
     @State private var requestID: PHImageRequestID?
-    @Environment(\.displayScale) private var displayScale
 
     var body: some View {
         ZStack {
@@ -1728,12 +1590,11 @@ struct Thumbnail: View {
             guard image == nil else { return }
             let opts = PHImageRequestOptions()
             opts.deliveryMode = .opportunistic
-            opts.resizeMode = .exact                 // sharp thumbnails (was .fast)
+            opts.resizeMode = .fast
             opts.isNetworkAccessAllowed = false
-            let px = 130 * displayScale               // points -> real pixels
             requestID = PHImageManager.default().requestImage(
                 for: asset,
-                targetSize: CGSize(width: px, height: px),
+                targetSize: CGSize(width: 240, height: 240),
                 contentMode: .aspectFill,
                 options: opts
             ) { img, _ in
@@ -1856,8 +1717,7 @@ struct PreviewView: View {
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 16).padding(.vertical, 8)
-        .glassEffect(.regular, in: Capsule())
-        .padding(.horizontal, 12)
+        .background(Color.black.opacity(0.45))
     }
 
     private var bottomPanel: some View {
@@ -1883,28 +1743,25 @@ struct PreviewView: View {
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            GlassEffectContainer(spacing: 10) {
-                HStack {
-                    actionButton("Close", "xmark", .white.opacity(0.18)) { dismiss() }
-                    Spacer()
-                    if let item = current, item.isScreenshot {
-                        actionButton("Compress", "arrow.down.right.and.arrow.up.left", .blue.opacity(0.8)) {
-                            editRequest = EditRequest(items: [item], kind: .compress)
-                        }
-                        Spacer()
-                    } else if let item = current, item.isLive {
-                        actionButton("Live Editor", "livephoto", .blue.opacity(0.8)) {
-                            editRequest = EditRequest(items: [item], kind: nil)
-                        }
-                        Spacer()
+            HStack {
+                actionButton("Close", "xmark", .white.opacity(0.18)) { dismiss() }
+                Spacer()
+                if let item = current, item.isScreenshot {
+                    actionButton("Compress", "arrow.down.right.and.arrow.up.left", .blue.opacity(0.8)) {
+                        editRequest = EditRequest(items: [item], kind: .compress)
                     }
-                    actionButton("Delete", "trash", .red.opacity(0.85)) { deleteCurrent() }
+                    Spacer()
+                } else if let item = current, item.isLive {
+                    actionButton("Live Editor", "livephoto", .blue.opacity(0.8)) {
+                        editRequest = EditRequest(items: [item], kind: nil)
+                    }
+                    Spacer()
                 }
+                actionButton("Delete", "trash", .red.opacity(0.85)) { deleteCurrent() }
             }
         }
-        .padding(16)
-        .glassEffect(.regular, in: .rect(cornerRadius: 28))
-        .padding(.horizontal, 10).padding(.bottom, 4)
+        .padding(.horizontal, 16).padding(.top, 10).padding(.bottom, 8)
+        .background(Color.black.opacity(0.6))
     }
 
     private func actionButton(_ title: String, _ icon: String, _ bg: Color, _ action: @escaping () -> Void) -> some View {
@@ -1913,9 +1770,8 @@ struct PreviewView: View {
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 16).padding(.vertical, 10)
-                .glassEffect(.regular.tint(bg).interactive(), in: Capsule())
+                .background(bg, in: Capsule())
         }
-        .buttonStyle(.plain)
     }
 
     private func deleteCurrent() {
@@ -2009,7 +1865,6 @@ struct StillView: View {
     @State private var image: UIImage?
     @State private var missing = false
     @State private var loadedHi = false
-    @State private var degraded = false
 
     var body: some View {
         ZStack {
@@ -2023,15 +1878,6 @@ struct StillView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .overlay(alignment: .top) {
-            if degraded && !SizeMode.allowDownloads {
-                Text("Low-quality preview · original is in iCloud")
-                    .font(.caption)
-                    .padding(.horizontal, 12).padding(.vertical, 6)
-                    .glassEffect(.regular, in: Capsule())
-                    .padding(.top, 56)
-            }
-        }
         .onAppear {
             let opts = PHImageRequestOptions()
             opts.deliveryMode = .opportunistic
@@ -2041,14 +1887,9 @@ struct StillView: View {
                 targetSize: CGSize(width: 1600, height: 1600),
                 contentMode: .aspectFit,
                 options: opts
-            ) { img, info in
-                let deg = (info?[PHImageResultIsDegradedKey] as? Bool) == true
+            ) { img, _ in
                 DispatchQueue.main.async {
-                    if let img {
-                        if !loadedHi { image = img; degraded = deg }
-                    } else if image == nil {
-                        missing = true
-                    }
+                    if let img { if !loadedHi { image = img } } else if image == nil { missing = true }
                 }
             }
         }
@@ -2066,7 +1907,7 @@ struct StillView: View {
                 options: opts
             ) { img, _ in
                 DispatchQueue.main.async {
-                    if let img { image = img; degraded = false } else { loadedHi = false }
+                    if let img { image = img } else { loadedHi = false }
                 }
             }
         }
