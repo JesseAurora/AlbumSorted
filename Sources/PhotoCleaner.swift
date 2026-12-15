@@ -2,7 +2,6 @@ import SwiftUI
 import Photos
 import PhotosUI
 import AVKit
-import Vision
 
 // MARK: - App
 
@@ -20,11 +19,9 @@ enum MediaFilter: String, CaseIterable, Identifiable {
     case videos = "Videos"
     case screenshots = "Screenshots"
     case live = "Live"
-    case liveSuggest = "Live → Photo"
     case big = "50 MB+"
     case blurry = "Blurry"
     case duplicates = "Duplicates"
-    case lowValue = "Maybe Delete"
     var id: String { rawValue }
 }
 
@@ -41,22 +38,7 @@ struct Rec: Codable {
     var mod: Double       // modification date, to detect edits
     var blur: Float?      // Laplacian variance (low = blurry)
     var hash: String?     // dHash hex; "-" = could not analyze
-    var motion: Float?    // Live Photo motion score (low = barely moves); -1 = could not analyze
-    var aes: Float?       // aesthetics score (-1...1); -99 = could not analyze
-    var util: Bool?       // "utility" shot: receipt, document, whiteboard...
-    var food: Bool?       // food / drink photo
     var size: Int64 { SizeMode.countICloud ? total : local }
-}
-
-struct JobState {
-    var running = false
-    var done = 0
-    var total = 0
-}
-
-enum Defaults {
-    static let motionThreshold = 8.0
-    static let tasteThreshold = 0.25
 }
 
 /// Global display switches (mirrors the Settings toggles).
@@ -310,129 +292,6 @@ enum DuplicateFinder {
     }
 }
 
-// MARK: - Suggestion analyzers (on-device Vision / video frames)
-
-struct TasteResult {
-    let id: String
-    let aes: Float
-    let util: Bool
-    let food: Bool
-}
-
-enum TasteAnalyzer {
-    static let foodWords = ["food", "meal", "dish", "dessert", "snack", "drink", "beverage", "cake", "pizza",
-                            "noodle", "soup", "salad", "sandwich", "fruit", "vegetable", "bread", "coffee",
-                            "burger", "sushi", "pasta", "rice", "meat", "seafood", "cookie", "chocolate",
-                            "ice_cream", "breakfast", "lunch", "dinner", "restaurant", "cuisine"]
-    static let utilWords = ["document", "receipt", "paper", "whiteboard", "blackboard", "menu", "handwriting"]
-
-    static func run(_ batch: [PHAsset]) -> [TasteResult] {
-        // Two workers, each re-using its own Vision requests (creating a request per photo reloads the
-        // model every time and exhausts memory).
-        let workers = 2
-        var out = [TasteResult?](repeating: nil, count: batch.count)
-        let lock = NSLock()
-        DispatchQueue.concurrentPerform(iterations: workers) { w in
-            let cls = VNClassifyImageRequest()
-            var aesReq: VNRequest?
-            if #available(iOS 18.0, *) { aesReq = VNCalculateImageAestheticsScoresRequest() }
-            var i = w
-            while i < batch.count {
-                autoreleasepool {
-                    let r = analyze(batch[i], cls: cls, aes: aesReq)
-                    lock.lock(); out[i] = r; lock.unlock()
-                }
-                i += workers
-            }
-        }
-        return out.compactMap { $0 }
-    }
-
-    static func analyze(_ asset: PHAsset, cls: VNClassifyImageRequest, aes: VNRequest?) -> TasteResult {
-        let failed = TasteResult(id: asset.localIdentifier, aes: -99, util: false, food: false)
-        let opts = PHImageRequestOptions()
-        opts.isSynchronous = true
-        opts.deliveryMode = .highQualityFormat
-        opts.resizeMode = .fast
-        opts.isNetworkAccessAllowed = false
-        var img: UIImage?
-        PHImageManager.default().requestImage(
-            for: asset, targetSize: CGSize(width: 256, height: 256),
-            contentMode: .aspectFill, options: opts
-        ) { i, _ in img = i }
-        guard let cg = img?.cgImage else { return failed }
-
-        let handler = VNImageRequestHandler(cgImage: cg, options: [:])
-        var reqs: [VNRequest] = [cls]
-        if let aes { reqs.append(aes) }
-        try? handler.perform(reqs)
-
-        var score: Float = 0.5
-        var util = false
-        if #available(iOS 18.0, *),
-           let ar = aes as? VNCalculateImageAestheticsScoresRequest,
-           let o = ar.results?.first {
-            score = o.overallScore
-            util = o.isUtility
-        }
-        var food = false
-        for o in cls.results ?? [] where o.confidence > 0.3 {
-            let id = o.identifier.lowercased()
-            if foodWords.contains(where: { id.contains($0) }) { food = true }
-            if o.confidence > 0.5, utilWords.contains(where: { id.contains($0) }) { util = true }
-        }
-        return TasteResult(id: asset.localIdentifier, aes: score, util: util, food: food)
-    }
-}
-
-enum MotionAnalyzer {
-    /// Mean difference between 3 frames of the Live Photo's video (0 = frozen, higher = more movement).
-    static func score(_ asset: PHAsset) async -> Float? {
-        guard let videoRes = MediaEditor.resources(asset).video else { return nil }
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("motion-\(UUID().uuidString).mov")
-        defer { try? FileManager.default.removeItem(at: tmp) }
-        guard await MediaEditor.writeFile(videoRes, to: tmp) else { return nil }
-
-        let v = AVURLAsset(url: tmp)
-        guard let dur = try? await v.load(.duration), dur.seconds > 0.2 else { return nil }
-
-        func sample(exact: Bool) async -> [[UInt8]] {
-            let gen = AVAssetImageGenerator(asset: v)
-            gen.appliesPreferredTrackTransform = true
-            gen.maximumSize = CGSize(width: 96, height: 96)
-            if exact {
-                let tol = CMTime(seconds: 0.05, preferredTimescale: 600)
-                gen.requestedTimeToleranceBefore = tol
-                gen.requestedTimeToleranceAfter = tol
-            }
-            var out: [[UInt8]] = []
-            for f in [0.1, 0.5, 0.9] {
-                let t = CMTime(seconds: dur.seconds * f, preferredTimescale: 600)
-                if let r = try? await gen.image(at: t), let g = Analyzer.grayBuffer(r.image, side: 48) {
-                    out.append(g)
-                }
-            }
-            return out
-        }
-
-        func difference(_ frames: [[UInt8]]) -> Float? {
-            guard frames.count == 3 else { return nil }
-            var total = 0.0
-            for i in 1..<3 {
-                var sum = 0
-                for j in 0..<frames[i].count { sum += abs(Int(frames[i][j]) - Int(frames[i - 1][j])) }
-                total += Double(sum) / Double(frames[i].count)
-            }
-            return Float(total / 2)
-        }
-
-        // Fast path: nearest keyframes (cheap). If they all look identical the clip probably has one
-        // keyframe, so fall back to exact frames.
-        if let d = difference(await sample(exact: false)), d > 0.3 { return d }
-        return difference(await sample(exact: true))
-    }
-}
-
 // MARK: - Editing tools (compress screenshots, Live Photo -> still / video)
 
 enum EditKind { case compress, liveStill, liveVideo, liveBoth }
@@ -624,7 +483,6 @@ final class LibraryModel: ObservableObject {
     @Published var denied = false
     @Published var pendingCount = 0
     @Published var busyText: String?
-    @Published var jobs: [String: JobState] = [:]
 
     @Published var analyzing = false
     @Published var analysisDone = 0
@@ -858,145 +716,21 @@ final class LibraryModel: ObservableObject {
         }
     }
 
-    // MARK: Suggestion jobs (Live → Photo, Maybe Delete): one heavy job at a time
+    // MARK: Background analysis job (blur + duplicates)
 
-    @Published var queuedJobs: [String] = []
-    @Published var tasteVersion = 0
-    @Published var motionVersion = 0
     private var activeJob: String?
-    private var tasteTask: Task<Void, Never>?
-    private var motionTask: Task<Void, Never>?
-
-    func motion(of id: String) -> Float? {
-        guard let m = recs[id]?.motion, m >= 0 else { return nil }
-        return m
-    }
-
-    func lowValueTag(of id: String, threshold: Float) -> String? {
-        guard let r = recs[id], let a = r.aes, a > -50 else { return nil }
-        if r.util == true { return "Utility" }
-        if r.food == true { return "Food" }
-        if a < threshold { return "Dull" }
-        return nil
-    }
 
     func requestJob(_ key: String) {
-        if activeJob == key || queuedJobs.contains(key) { return }
-        if activeJob != nil {
-            queuedJobs.append(key)
-            return
-        }
-        startJob(key)
+        if activeJob == key { return }
+        if activeJob == nil, key == "blur" { startAnalysis() }
     }
 
-    private func startJob(_ key: String) {
-        switch key {
-        case "blur": startAnalysis()
-        case "taste": startTaste()
-        case "motion": startMotion()
-        default: break
-        }
-        if activeJob == nil, !queuedJobs.isEmpty { startJob(queuedJobs.removeFirst()) }
+    func stopJob(_ key: String) {
+        if key == "blur" { analysisTask?.cancel() }
     }
 
     private func jobFinished(_ key: String) {
         if activeJob == key { activeJob = nil }
-        if activeJob == nil, !queuedJobs.isEmpty { startJob(queuedJobs.removeFirst()) }
-    }
-
-    func stopJob(_ key: String) {
-        queuedJobs.removeAll { $0 == key }
-        switch key {
-        case "blur": analysisTask?.cancel()
-        case "taste": tasteTask?.cancel()
-        case "motion": motionTask?.cancel()
-        default: break
-        }
-    }
-
-    private func startTaste() {
-        guard jobs["taste"]?.running != true else { return }
-        let targets = items
-            .filter { !$0.isVideo && !$0.isScreenshot && recs[$0.id]?.aes == nil }
-            .sorted { $0.date > $1.date }                 // newest first, so useful results appear early
-            .map(\.asset)
-        guard !targets.isEmpty else { return }
-        activeJob = "taste"
-        jobs["taste"] = JobState(running: true, done: 0, total: targets.count)
-        tasteTask = Task {
-            var processed = 0
-            var lastBump = Date.distantPast
-            let batchSize = 60
-            for start in stride(from: 0, to: targets.count, by: batchSize) {
-                if Task.isCancelled { break }
-                let batch = Array(targets[start..<min(start + batchSize, targets.count)])
-                let results = await Task.detached(priority: .utility) { TasteAnalyzer.run(batch) }.value
-                for r in results {
-                    recs[r.id]?.aes = r.aes
-                    recs[r.id]?.util = r.util
-                    recs[r.id]?.food = r.food
-                }
-                processed += batch.count
-                jobs["taste"] = JobState(running: true, done: processed, total: targets.count)
-                if Date().timeIntervalSince(lastBump) > 2 { tasteVersion += 1; lastBump = Date() }
-                if processed % 1200 == 0 { saveCache() }
-            }
-            jobs["taste"]?.running = false
-            tasteVersion += 1
-            saveCache()
-            jobFinished("taste")
-        }
-    }
-
-    private func startMotion() {
-        guard jobs["motion"]?.running != true else { return }
-        let targets = items
-            .filter { $0.isLive && recs[$0.id]?.motion == nil }
-            .sorted { $0.date > $1.date }
-            .map(\.asset)
-        guard !targets.isEmpty else { return }
-        activeJob = "motion"
-        jobs["motion"] = JobState(running: true, done: 0, total: targets.count)
-        motionTask = Task {
-            var processed = 0
-            var lastBump = Date.distantPast
-            let width = 2
-            for start in stride(from: 0, to: targets.count, by: width) {
-                if Task.isCancelled { break }
-                let group = Array(targets[start..<min(start + width, targets.count)])
-                let scores: [(String, Float)] = await withTaskGroup(of: (String, Float).self) { g in
-                    for a in group {
-                        g.addTask { (a.localIdentifier, await MotionAnalyzer.score(a) ?? -1) }
-                    }
-                    var out: [(String, Float)] = []
-                    for await r in g { out.append(r) }
-                    return out
-                }
-                for (id, m) in scores { recs[id]?.motion = m }
-                processed += group.count
-                jobs["motion"] = JobState(running: true, done: processed, total: targets.count)
-                if Date().timeIntervalSince(lastBump) > 2 { motionVersion += 1; lastBump = Date() }
-                if processed % 200 == 0 { saveCache() }
-            }
-            jobs["motion"]?.running = false
-            motionVersion += 1
-            saveCache()
-            jobFinished("motion")
-        }
-    }
-
-    func resetSuggestions() {
-        stopJob("taste")
-        stopJob("motion")
-        for k in recs.keys {
-            recs[k]?.motion = nil
-            recs[k]?.aes = nil
-            recs[k]?.util = nil
-            recs[k]?.food = nil
-        }
-        tasteVersion += 1
-        motionVersion += 1
-        saveCache()
     }
 
     func resetAnalysis() {
@@ -1135,8 +869,6 @@ struct Sig: Equatable {
     var desc = true
     var blur = 0.0
     var countICloud = true
-    var motion = 0.0
-    var taste = 0.0
 }
 
 final class ListCache {
@@ -1159,7 +891,6 @@ struct EditOptionsView: View {
     let onStart: (_ keepDate: Bool, _ deleteOriginals: Bool) -> Void
     let onCancel: () -> Void
 
-    @State private var keepDate = true
     @State private var deleteOriginals = false
 
     private var title: String {
@@ -1183,15 +914,6 @@ struct EditOptionsView: View {
             Text(title).font(.headline)
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("Date of the new copies").font(.subheadline.weight(.semibold))
-                Picker("Date", selection: $keepDate) {
-                    Text("Same as original").tag(true)
-                    Text("Current time").tag(false)
-                }
-                .pickerStyle(.segmented)
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
                 Text("Originals").font(.subheadline.weight(.semibold))
                 Picker("Originals", selection: $deleteOriginals) {
                     Text("Keep").tag(false)
@@ -1205,7 +927,7 @@ struct EditOptionsView: View {
                 Button("Cancel", role: .cancel) { onCancel() }
                 Spacer()
                 Button {
-                    onStart(keepDate, deleteOriginals)
+                    onStart(false, deleteOriginals)
                 } label: {
                     Text(deleteOriginals ? "Save & delete originals" : "Save copies").bold()
                 }
@@ -1214,7 +936,7 @@ struct EditOptionsView: View {
             }
         }
         .padding(20)
-        .presentationDetents([.height(340)])
+        .presentationDetents([.height(260)])
     }
 }
 
@@ -1302,8 +1024,6 @@ struct ContentView: View {
 
     @AppStorage("refreshOnLaunch") private var refreshOnLaunch = false
     @AppStorage("blurThreshold") private var blurThreshold = 60.0
-    @AppStorage("motionThreshold") private var motionThreshold = Defaults.motionThreshold
-    @AppStorage("tasteThreshold") private var tasteThreshold = Defaults.tasteThreshold
     @AppStorage("countICloud") private var countICloud = true
     @AppStorage("allowDownloads") private var allowDownloads = false
 
@@ -1326,12 +1046,10 @@ struct ContentView: View {
 
     private func sig(for f: MediaFilter) -> Sig {
         var g = Sig(version: model.version, analysisVersion: 0, sort: sortKey, desc: descending,
-                    blur: 0, countICloud: countICloud, motion: 0, taste: 0)
+                    blur: 0, countICloud: countICloud)
         switch f {
         case .blurry: g.analysisVersion = model.analysisVersion; g.blur = blurThreshold
         case .duplicates: g.analysisVersion = model.analysisVersion
-        case .liveSuggest: g.analysisVersion = model.motionVersion; g.motion = motionThreshold
-        case .lowValue: g.analysisVersion = model.tasteVersion; g.taste = tasteThreshold
         default: break
         }
         return g
@@ -1352,12 +1070,6 @@ struct ContentView: View {
         case .videos: return it.isVideo
         case .screenshots: return it.isScreenshot
         case .live: return it.isLive
-        case .liveSuggest:
-            guard it.isLive, let m = model.motion(of: it.id) else { return false }
-            return m < Float(motionThreshold)
-        case .lowValue:
-            guard !it.isVideo, !it.isScreenshot, !it.asset.isFavorite else { return false }
-            return model.lowValueTag(of: it.id, threshold: Float(tasteThreshold)) != nil
         case .big: return it.size > 50_000_000
         case .blurry:
             guard !it.isVideo, !it.isScreenshot, let b = model.blur(of: it.id) else { return false }
@@ -1438,16 +1150,12 @@ struct ContentView: View {
                 }
             }
             .onChange(of: pageID) { _, new in
-                // Only start analysis once you stay on a tab (not while swiping past it),
-                // and never more than one heavy job at a time.
+                // Only start analysis once you stay on the tab (not while swiping past it).
                 jobDebounce?.cancel()
-                let key: String? = (new == .blurry || new == .duplicates) ? "blur"
-                    : new == .liveSuggest ? "motion"
-                    : new == .lowValue ? "taste" : nil
-                if let key {
+                if new == .blurry || new == .duplicates {
                     jobDebounce = Task {
                         try? await Task.sleep(for: .seconds(1))
-                        if !Task.isCancelled { await model.requestJob(key) }
+                        if !Task.isCancelled { await model.requestJob("blur") }
                     }
                 }
             }
@@ -1658,7 +1366,6 @@ struct GridPage: View {
     let onRefresh: () async -> Void
     let onAutoSelectDuplicates: () -> Void
 
-    @AppStorage("tasteThreshold") private var tasteThreshold = Defaults.tasteThreshold
     @State private var store = FrameStore()
     @State private var dragAdds: Bool?
 
@@ -1679,15 +1386,7 @@ struct GridPage: View {
                     .font(.footnote).foregroundStyle(.secondary)
                     .padding(.bottom, 6)
 
-                if let h = hint {
-                    Text(h)
-                        .font(.caption).foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 16).padding(.bottom, 8)
-                }
-                if filter == .blurry || filter == .duplicates || filter == .liveSuggest || filter == .lowValue {
-                    analysisBanner
-                }
+                if filter == .blurry || filter == .duplicates { analysisBanner }
                 if filter == .duplicates && !model.dupGroups.isEmpty {
                     Button {
                         onAutoSelectDuplicates()
@@ -1744,45 +1443,12 @@ struct GridPage: View {
         .refreshable { await onRefresh() }
     }
 
-    private func tagFor(_ item: MediaItem) -> String? {
-        switch filter {
-        case .lowValue: return model.lowValueTag(of: item.id, threshold: Float(tasteThreshold))
-        case .liveSuggest: return "Static"
-        default: return nil
-        }
-    }
-
-    private var jobKey: String {
-        switch filter {
-        case .liveSuggest: return "motion"
-        case .lowValue: return "taste"
-        default: return "blur"
-        }
-    }
-
-    private var hint: String? {
-        switch filter {
-        case .liveSuggest: return "Live Photos that barely move. A normal picture would do — use Select › Live Editor."
-        case .lowValue: return "Food, receipts, dull or low-scoring shots (favorites are never listed). Check before deleting."
-        default: return nil
-        }
-    }
-
     private var banner: (running: Bool, done: Int, total: Int) {
-        switch filter {
-        case .liveSuggest:
-            let j = model.jobs["motion"]
-            return (j?.running ?? false, j?.done ?? 0, j?.total ?? 0)
-        case .lowValue:
-            let j = model.jobs["taste"]
-            return (j?.running ?? false, j?.done ?? 0, j?.total ?? 0)
-        default:
-            return (model.analyzing, model.analysisDone, model.analysisTotal)
-        }
+        (model.analyzing, model.analysisDone, model.analysisTotal)
     }
 
     private func cell(_ item: MediaItem) -> some View {
-        Cell(item: item, selecting: selecting, selected: selection.contains(item.id), tag: tagFor(item))
+        Cell(item: item, selecting: selecting, selected: selection.contains(item.id))
             .background(
                 GeometryReader { proxy in
                     Color.clear.preference(
@@ -1815,15 +1481,11 @@ struct GridPage: View {
                     Text("Analyzing newest first… \(banner.done)/\(banner.total)")
                         .font(.caption2).foregroundStyle(.secondary)
                     Spacer()
-                    Button("Stop") { model.stopJob(jobKey) }
+                    Button("Stop") { model.stopJob("blur") }
                         .font(.caption2.weight(.semibold))
                 }
             }
             .padding(.horizontal).padding(.bottom, 8)
-        } else if model.queuedJobs.contains(jobKey) {
-            Text("Waiting for another analysis to finish…")
-                .font(.caption2).foregroundStyle(.secondary)
-                .padding(.bottom, 8)
         }
     }
 
@@ -1836,12 +1498,6 @@ struct GridPage: View {
         case .duplicates:
             ContentUnavailableView("No duplicates found", systemImage: "square.on.square",
                                    description: Text(model.analyzing ? "Still analyzing…" : "Only photos with the same pixel size and near-identical content are grouped."))
-        case .liveSuggest:
-            ContentUnavailableView("No suggestions", systemImage: "livephoto",
-                                   description: Text(banner.running ? "Still analyzing…" : "Raise the motion threshold in Settings to suggest more."))
-        case .lowValue:
-            ContentUnavailableView("Nothing to suggest", systemImage: "sparkles",
-                                   description: Text(banner.running ? "Still analyzing…" : "Raise the dull threshold in Settings to suggest more."))
         default:
             ContentUnavailableView("Nothing here", systemImage: "photo")
         }
@@ -2366,8 +2022,6 @@ struct SettingsView: View {
 
     @AppStorage("refreshOnLaunch") private var refreshOnLaunch = false
     @AppStorage("blurThreshold") private var blurThreshold = 60.0
-    @AppStorage("motionThreshold") private var motionThreshold = Defaults.motionThreshold
-    @AppStorage("tasteThreshold") private var tasteThreshold = Defaults.tasteThreshold
     @AppStorage("countICloud") private var countICloud = true
     @AppStorage("allowDownloads") private var allowDownloads = false
     @Environment(\.dismiss) private var dismiss
@@ -2404,22 +2058,6 @@ struct SettingsView: View {
                     Text("Blurry & duplicates")
                 } footer: {
                     Text("Higher threshold = more photos flagged as blurry. Duplicates are photos with the same pixel size and near-identical content; screenshots are skipped. Photos that exist only in iCloud can't be analyzed.")
-                }
-
-                Section {
-                    VStack(alignment: .leading) {
-                        Text("Live motion threshold: \(Int(motionThreshold))")
-                        Slider(value: $motionThreshold, in: 2...30, step: 1)
-                    }
-                    VStack(alignment: .leading) {
-                        Text("Dull threshold: \(String(format: "%.2f", tasteThreshold))")
-                        Slider(value: $tasteThreshold, in: -0.5...0.8, step: 0.05)
-                    }
-                    Button("Re-analyze suggestions") { model.resetSuggestions(); dismiss() }
-                } header: {
-                    Text("Suggestions")
-                } footer: {
-                    Text("Live → Photo lists Live Photos that barely move (higher threshold = more suggested). Maybe Delete lists food, receipts and documents, and photos Apple's on-device model rates as dull (higher threshold = more suggested). Both are guesses made on this iPhone, so look before you delete.")
                 }
 
                 Section {
