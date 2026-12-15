@@ -1708,6 +1708,24 @@ struct ContentView: View {
                 } else if k.shots > 0 {
                     Button { startCompress() } label: {
                         Label("Compress", systemImage: "arrow.down.right.and.arrow.up.left")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 15)
+                            .padding(.vertical, 9)
+                            .background(
+                                LinearGradient(
+                                    colors: [Color.accentColor, Color.blue],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                in: Capsule()
+                            )
+                            .overlay {
+                                Capsule().strokeBorder(Color.white.opacity(0.45), lineWidth: 0.8)
+                            }
+                            .shadow(color: Color.accentColor.opacity(0.35), radius: 8, y: 3)
+                    }
+                    .buttonStyle(.plain)
                 } else if k.photos > 0 {
                     Button { startShrinkPhotos() } label: {
                         Label("Shrink", systemImage: "arrow.down.right.and.arrow.up.left")
