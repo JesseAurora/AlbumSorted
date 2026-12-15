@@ -1531,41 +1531,35 @@ struct ContentView: View {
     }
 
     private var pager: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(spacing: 0) {
-                ForEach(MediaFilter.allCases) { f in
-                    GridPage(
-                        filter: f,
-                        sections: sections(for: f),
-                        model: model,
-                        selecting: $selecting,
-                        selection: $selection,
-                        dragSelecting: $dragSelecting,
-                        topInset: hideTopChrome ? 8 : 54,
-                        onScrollDirection: { isScrollingDown in
-                            if hideTopChrome != isScrollingDown {
-                                withAnimation(.spring(duration: 0.28)) {
-                                    hideTopChrome = isScrollingDown
-                                }
+        TabView(selection: $pageID) {
+            ForEach(MediaFilter.allCases) { f in
+                GridPage(
+                    filter: f,
+                    sections: sections(for: f),
+                    model: model,
+                    selecting: $selecting,
+                    selection: $selection,
+                    dragSelecting: $dragSelecting,
+                    topInset: hideTopChrome ? 8 : 54,
+                    onScrollDirection: { isScrollingDown in
+                        if hideTopChrome != isScrollingDown {
+                            withAnimation(.spring(duration: 0.28)) {
+                                hideTopChrome = isScrollingDown
                             }
-                        },
-                        onOpen: { item, list in
-                            if let i = list.firstIndex(of: item) {
-                                preview = PreviewRequest(list: list, index: i)
-                            }
-                        },
-                        onRefresh: { await model.refresh(.incremental) },
-                        onAutoSelectDuplicates: autoSelectDuplicates
-                    )
-                    .containerRelativeFrame(.horizontal)
-                    .id(f)
-                }
+                        }
+                    },
+                    onOpen: { item, list in
+                        if let i = list.firstIndex(of: item) {
+                            preview = PreviewRequest(list: list, index: i)
+                        }
+                    },
+                    onRefresh: { await model.refresh(.incremental) },
+                    onAutoSelectDuplicates: autoSelectDuplicates
+                )
+                .tag(Optional(f))
             }
-            .scrollTargetLayout()
         }
-        .scrollTargetBehavior(.paging)
-        .scrollPosition(id: $pageID)
-        .scrollDisabled(dragSelecting)
+        .tabViewStyle(.page(indexDisplayMode: .never))
     }
 
     // MARK: Toolbar / selection bar
@@ -1882,7 +1876,7 @@ struct GridPage: View {
     @State private var scrollFraction: CGFloat = 0
     @State private var scrubTargetID: String?
 
-    private let columns = [GridItem(.adaptive(minimum: 110), spacing: 2)]
+    private let columns = [GridItem(.adaptive(minimum: 112), spacing: 1.5)]
 
     private var flat: [MediaItem] { sections.flatMap(\.items) }
 
@@ -1907,7 +1901,7 @@ struct GridPage: View {
         GeometryReader { outerGeo in
             ScrollViewReader { scrollProxy in
                 ZStack(alignment: .trailing) {
-                    ScrollView(showsIndicators: false) {
+                    ScrollView(.vertical, showsIndicators: true) {
                         VStack(spacing: 0) {
                             Color.clear
                                 .frame(height: topInset)
@@ -1921,29 +1915,29 @@ struct GridPage: View {
                                 )
 
                             Text(summary)
-                                .font(.footnote).foregroundStyle(.secondary)
-                                .padding(.bottom, 6)
+                                .font(.caption2).foregroundStyle(.secondary)
+                                .padding(.vertical, 4)
 
                             if filter == .blurry || filter == .duplicates { analysisBanner }
                             if filter == .duplicates && !model.dupGroups.isEmpty {
                                 Button {
                                     onAutoSelectDuplicates()
                                 } label: {
-                                    Label("Auto-select extras (keeps the largest of each group)",
+                                    Label("Auto-select extras (keeps largest)",
                                           systemImage: "checkmark.circle")
-                                        .font(.footnote.weight(.semibold))
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 6)
-                                        .liquidGlass(cornerRadius: 14)
+                                        .font(.caption.weight(.semibold))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .liquidGlass(cornerRadius: 12)
                                 }
                                 .buttonStyle(.plain)
-                                .padding(.bottom, 8)
+                                .padding(.bottom, 6)
                             }
 
                             if flat.isEmpty {
                                 emptyState.padding(.top, 60)
                             } else {
-                                LazyVGrid(columns: columns, spacing: 2) {
+                                LazyVGrid(columns: columns, spacing: 1.5) {
                                     ForEach(sections) { sec in
                                         Section {
                                             ForEach(sec.items) { item in
@@ -1953,9 +1947,9 @@ struct GridPage: View {
                                         } header: {
                                             if let t = sec.title {
                                                 Text(t)
-                                                    .font(.footnote.weight(.semibold))
+                                                    .font(.caption.weight(.semibold))
                                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                                    .padding(.horizontal, 10).padding(.vertical, 7)
+                                                    .padding(.horizontal, 10).padding(.vertical, 5)
                                                     .background(.ultraThinMaterial)
                                             }
                                         }
@@ -1963,10 +1957,9 @@ struct GridPage: View {
                                 }
                                 .coordinateSpace(name: "grid")
                                 .onPreferenceChange(FramePref.self) { store.frames = $0 }
-                                // Long-press then drag to swipe-select multiple items without blocking vertical scroll
                                 .simultaneousGesture(
-                                    LongPressGesture(minimumDuration: 0.25)
-                                        .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named("grid")))
+                                    LongPressGesture(minimumDuration: 0.3)
+                                        .sequenced(before: DragGesture(minimumDistance: 2, coordinateSpace: .named("grid")))
                                         .onChanged { value in
                                             if case .second(true, let drag) = value {
                                                 if !selecting { selecting = true }
@@ -2008,8 +2001,7 @@ struct GridPage: View {
                     .scrollDisabled(dragSelecting)
                     .refreshable { await onRefresh() }
 
-                    // Custom enlarged right-side touch scrollbar
-                    if flat.count > 24 {
+                    if flat.count > 40 {
                         FastScroller(
                             itemCount: flat.count,
                             scrollFraction: scrollFraction,
@@ -2106,70 +2098,90 @@ struct Cell: View {
     let selected: Bool
     var tag: String? = nil
 
+    private var compactSizeText: String {
+        if item.size == 0 && item.total > 0 { return "iCloud" }
+        return formatBytes(item.size)
+    }
+
+    private var compactAgeText: String {
+        guard item.date != .distantPast else { return "" }
+        let days = max(Int(Date().timeIntervalSince(item.date) / 86_400), 0)
+        if days < 1 { return "Today" }
+        if days < 30 { return "\(days)d" }
+        let months = days / 30
+        if months < 12 { return "\(months)mo" }
+        return "\(days / 365)y"
+    }
+
     var body: some View {
-        Color.gray.opacity(0.15)
+        Color.black.opacity(0.08)
             .aspectRatio(1, contentMode: .fit)
             .overlay(Thumbnail(asset: item.asset))
             .clipped()
-            .overlay(alignment: .bottomLeading) {
-                HStack(spacing: 3) {
-                    if item.local < item.total {
-                        Image(systemName: "icloud").font(.system(size: 9))
-                    }
-                    Text(item.size == 0 && item.total > 0 ? "iCloud" : formatBytes(item.size))
-                        .font(.caption2.bold())
-                }
-                .padding(.horizontal, 6).padding(.vertical, 2.5)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.35), lineWidth: 0.6)
-                }
-                .foregroundStyle(.primary)
-                .padding(4)
-            }
+            // Top: subtle item type / age / video length (immersive, minimal)
             .overlay(alignment: .topLeading) {
-                if item.isLive {
-                    Text("LIVE")
-                        .font(.system(size: 9, weight: .bold))
-                        .padding(.horizontal, 5).padding(.vertical, 2)
-                        .background(Color.yellow.opacity(0.92), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                        .foregroundStyle(.black)
-                        .padding(4)
+                HStack(spacing: 4) {
+                    if item.isLive {
+                        Text("LIVE")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.92))
+                    } else if item.isVideo {
+                        let s = Int(item.asset.duration)
+                        Text(String(format: "%d:%02d", s / 60, s % 60))
+                            .font(.system(size: 8, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.92))
+                    }
+                    if !compactAgeText.isEmpty {
+                        Text(compactAgeText)
+                            .font(.system(size: 8, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.82))
+                    }
                 }
-            }
-            .overlay(alignment: .bottomTrailing) {
-                if let tag {
-                    Text(tag)
-                        .font(.system(size: 9, weight: .bold))
-                        .padding(.horizontal, 5).padding(.vertical, 2)
-                        .background(Color.orange)
-                        .foregroundStyle(.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
-                        .padding(4)
-                }
-                if item.isVideo {
-                    let s = Int(item.asset.duration)
-                    Text(String(format: "%d:%02d", s / 60, s % 60))
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 5).padding(.vertical, 2)
-                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                        .foregroundStyle(.primary)
-                        .padding(4)
-                }
+                .padding(.horizontal, 4)
+                .padding(.vertical, 2)
+                .background(Color.black.opacity(0.28), in: Capsule())
+                .padding(3)
             }
             .overlay(alignment: .topTrailing) {
                 if selecting {
                     Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                        .font(.title3)
+                        .font(.body)
                         .foregroundStyle(selected ? Color.accentColor : Color.white)
-                        .shadow(radius: 2)
+                        .shadow(color: .black.opacity(0.45), radius: 2)
                         .padding(4)
+                }
+            }
+            // Bottom: compact storage size only so the photo stays immersive
+            .overlay(alignment: .bottomLeading) {
+                HStack(spacing: 2) {
+                    if item.local < item.total {
+                        Image(systemName: "icloud")
+                            .font(.system(size: 8, weight: .semibold))
+                    }
+                    Text(compactSizeText)
+                        .font(.system(size: 9, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(.white.opacity(0.95))
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(Color.black.opacity(0.32), in: Capsule())
+                .padding(3)
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if let tag {
+                    Text(tag)
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.75), in: Capsule())
+                        .padding(3)
                 }
             }
             .overlay {
                 if selected {
-                    Color.accentColor.opacity(0.28)
+                    Color.accentColor.opacity(0.22)
                         .overlay {
                             Rectangle()
                                 .strokeBorder(Color.accentColor, lineWidth: 2)
