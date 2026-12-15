@@ -1,45 +1,28 @@
 name: Build IPA
-
 on:
   workflow_dispatch:
   push:
     branches: [main]
-
 jobs:
   build:
-    # Xcode 26 SDK is required for the SwiftUI Glass / glassEffect APIs.
-    # Use Intel macOS 26 to retain the x64 runner architecture.
-    runs-on: macos-26-intel
-    timeout-minutes: 45
-
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-
-      - name: Show Xcode and iOS SDK versions
-        run: |
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
-
       - name: Install XcodeGen
         run: brew install xcodegen
-
       - name: Generate Xcode project
         run: xcodegen generate
-
       - name: Build (unsigned)
         run: |
           xcodebuild -project PhotoCleaner.xcodeproj -scheme PhotoCleaner \
             -configuration Release -sdk iphoneos -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
-
       - name: Package IPA
         run: |
-          mkdir -p Payload
+          mkdir Payload
           cp -R build/Build/Products/Release-iphoneos/PhotoCleaner.app Payload/
           zip -r PhotoCleaner.ipa Payload
-
       - uses: actions/upload-artifact@v4
         with:
           name: PhotoCleaner-ipa
           path: PhotoCleaner.ipa
-          retention-days: 7
