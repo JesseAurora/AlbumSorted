@@ -352,7 +352,7 @@ enum DuplicateFinder {
 
 // MARK: - Editing tools (compress screenshots, Live Photo -> still / video)
 
-enum EditKind { case compress, liveStill, liveVideo, liveBoth }
+enum EditKind { case compress, shrinkPhoto, liveStill, liveVideo, liveBoth }
 
 struct EditRequest {
     var items: [MediaItem]
@@ -425,6 +425,7 @@ enum MediaEditor {
     static func process(kind: EditKind, asset: PHAsset, keepDate: Bool) async -> EditOutcome? {
         switch kind {
         case .compress: return await compress(asset, keepDate: keepDate)
+        case .shrinkPhoto: return await shrinkPhoto(asset, keepDate: keepDate)
         case .liveStill: return await liveStill(asset, keepDate: keepDate)
         case .liveVideo: return await liveVideo(asset, keepDate: keepDate)
         case .liveBoth:
@@ -445,6 +446,21 @@ enum MediaEditor {
         let orientation = props?[kCGImagePropertyOrientation] as? UInt32
         guard let heic = encodeHEIC(cg, quality: 0.75, orientation: orientation),
               heic.count < data.count else { return nil }           // skip if it wouldn't be smaller
+        guard await saveNewPhoto(heic, uti: "public.heic", like: asset, keepDate: keepDate) else { return nil }
+        return EditOutcome(newBytes: Int64(heic.count))
+    }
+
+    /// Normal still photo -> smaller HEIC copy (re-encodes at 0.65 quality if smaller than original).
+    static func shrinkPhoto(_ asset: PHAsset, keepDate: Bool) async -> EditOutcome? {
+        let rs = PHAssetResource.assetResources(for: asset)
+        guard let res = rs.first(where: { $0.type == .fullSizePhoto }) ?? rs.first(where: { $0.type == .photo }),
+              let data = await readData(res),
+              let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+        let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+        let orientation = props?[kCGImagePropertyOrientation] as? UInt32
+        guard let heic = encodeHEIC(cg, quality: 0.65, orientation: orientation),
+              heic.count < data.count else { return nil }
         guard await saveNewPhoto(heic, uti: "public.heic", like: asset, keepDate: keepDate) else { return nil }
         return EditOutcome(newBytes: Int64(heic.count))
     }
@@ -833,7 +849,13 @@ final class LibraryModel: ObservableObject {
     /// Runs the edit on each item, optionally deletes the originals afterwards.
     /// Returns a short summary for the toast and the ids that were deleted.
     func performEdit(kind: EditKind, items: [MediaItem], keepDate: Bool, deleteOriginals: Bool) async -> (String, Set<String>) {
-        let todo = items.filter { kind == .compress ? $0.isScreenshot : $0.isLive }
+        let todo = items.filter {
+            switch kind {
+            case .compress: return $0.isScreenshot
+            case .shrinkPhoto: return !$0.isVideo && !$0.isScreenshot
+            case .liveStill, .liveVideo, .liveBoth: return $0.isLive
+            }
+        }
         guard !todo.isEmpty else { return ("Nothing to do for the selected items", []) }
 
         var okIDs = Set<String>()
@@ -877,6 +899,10 @@ final class LibraryModel: ObservableObject {
             msg = deleted.isEmpty
                 ? "Saved \(n) compressed copies · delete originals to free ≈\(formatBytes(saved))"
                 : "Compressed \(n) · freed ≈\(formatBytes(saved))"
+        case .shrinkPhoto:
+            msg = deleted.isEmpty
+                ? "Saved \(n) smaller copies · delete originals to free ≈\(formatBytes(saved))"
+                : "Shrank \(n) photos · freed ≈\(formatBytes(saved))"
         case .liveStill:
             msg = deleted.isEmpty
                 ? "Saved \(n) normal photos · delete originals to free ≈\(formatBytes(saved))"
@@ -958,6 +984,7 @@ struct EditOptionsView: View {
     private var title: String {
         switch kind {
         case .compress: return "Compress \(count) Screenshot\(count == 1 ? "" : "s")"
+        case .shrinkPhoto: return "Shrink \(count) Photo\(count == 1 ? "" : "s")"
         case .liveStill: return "Convert \(count) Live Photo\(count == 1 ? "" : "s")"
         case .liveVideo: return "Extract Video from \(count) Live Photo\(count == 1 ? "" : "s")"
         case .liveBoth: return "Split \(count) Live Photo\(count == 1 ? "" : "s")"
@@ -967,6 +994,7 @@ struct EditOptionsView: View {
     private var subtitle: String {
         switch kind {
         case .compress: return "Re-encodes PNG screenshots to space-saving HEIC."
+        case .shrinkPhoto: return "Re-encodes photos to a smaller HEIC copy."
         case .liveStill: return "Saves the crisp still frame as a standard HEIC photo."
         case .liveVideo: return "Saves the embedded ~3s video clip separately."
         case .liveBoth: return "Saves both the normal HEIC photo and video clip."
@@ -1595,19 +1623,20 @@ struct ContentView: View {
         }
     }
 
-    private func kinds() -> (shots: Int, lives: Int) {
+    private func kinds() -> (shots: Int, lives: Int, photos: Int) {
         if cache.byIDVersion != model.version {
             cache.byID = Dictionary(model.items.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
             cache.byIDVersion = model.version
         }
-        var shots = 0, lives = 0
+        var shots = 0, lives = 0, photos = 0
         for id in selection {
             if let it = cache.byID[id] {
                 if it.isScreenshot { shots += 1 }
                 if it.isLive { lives += 1 }
+                if !it.isVideo && !it.isScreenshot { photos += 1 }
             }
         }
-        return (shots, lives)
+        return (shots, lives, photos)
     }
 
     /// Liquid Glass bottom selection bar with center-aligned Live Editor / Compress action
@@ -1679,6 +1708,9 @@ struct ContentView: View {
                 } else if k.shots > 0 {
                     Button { startCompress() } label: {
                         Label("Compress", systemImage: "arrow.down.right.and.arrow.up.left")
+                } else if k.photos > 0 {
+                    Button { startShrinkPhotos() } label: {
+                        Label("Shrink", systemImage: "arrow.down.right.and.arrow.up.left")
                             .font(.subheadline.weight(.bold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 15)
@@ -1716,6 +1748,12 @@ struct ContentView: View {
         let shots = selectedItems().filter { $0.isScreenshot }
         if shots.isEmpty { toaster.show("Select some screenshots first") }
         else { editRequest = EditRequest(items: shots, kind: .compress) }
+    }
+
+    private func startShrinkPhotos() {
+        let photos = selectedItems().filter { !$0.isVideo && !$0.isScreenshot }
+        if photos.isEmpty { toaster.show("Select some photos first") }
+        else { editRequest = EditRequest(items: photos, kind: .shrinkPhoto) }
     }
 
     private func startLive() {
@@ -2376,6 +2414,10 @@ struct PreviewView: View {
                 } else if let item = current, item.isLive {
                     actionButton("Live Editor", "livephoto", .blue) {
                         editRequest = EditRequest(items: [item], kind: nil)
+                    }
+                } else if let item = current, !item.isVideo {
+                    actionButton("Shrink", "arrow.down.right.and.arrow.up.left", .blue) {
+                        editRequest = EditRequest(items: [item], kind: .shrinkPhoto)
                     }
                 }
             }
