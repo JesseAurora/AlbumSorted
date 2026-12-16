@@ -594,9 +594,9 @@ final class LibraryModel: ObservableObject {
         version += 1
     }
 
-    func refresh(_ policy: Policy) async {
+    func refresh(_ policy: Policy, clearHidden: Bool = false) async {
         guard !isLoading else { return }
-        if !hiddenIDs.isEmpty {
+        if clearHidden && !hiddenIDs.isEmpty {
             hiddenIDs.removeAll()
             UserDefaults.standard.removeObject(forKey: "hiddenMediaIDs")
         }
@@ -1483,7 +1483,7 @@ struct ContentView: View {
                                     Text("\(model.pendingCount) new items")
                                         .font(.footnote)
                                     Spacer()
-                                    Button("Refresh") { Task { await model.refresh(.incremental) } }
+                                    Button("Refresh") { Task { await model.refresh(.incremental, clearHidden: true) } }
                                         .font(.footnote.weight(.semibold))
                                 }
                                 .padding(.horizontal, 14).padding(.vertical, 8)
@@ -1535,8 +1535,8 @@ struct ContentView: View {
             .sheet(isPresented: $showSettings) {
                 SettingsView(
                     model: model,
-                    onRefresh: { Task { await model.refresh(.incremental) } },
-                    onFull: { Task { await model.refresh(.full) } }
+                    onRefresh: { Task { await model.refresh(.incremental, clearHidden: true) } },
+                    onFull: { Task { await model.refresh(.full, clearHidden: true) } }
                 )
             }
         }
@@ -1607,12 +1607,19 @@ struct ContentView: View {
         }
     }
 
+    private func isAdjacentTab(_ f: MediaFilter) -> Bool {
+        let all = MediaFilter.allCases
+        guard let curIdx = all.firstIndex(of: current),
+              let idx = all.firstIndex(of: f) else { return true }
+        return abs(curIdx - idx) <= 1
+    }
+
     private var pager: some View {
         TabView(selection: $pageID) {
             ForEach(MediaFilter.allCases) { f in
                 GridPage(
                     filter: f,
-                    sections: sections(for: f),
+                    sections: isAdjacentTab(f) ? sections(for: f) : (cache.d[f] ?? []),
                     model: model,
                     selecting: $selecting,
                     selection: $selection,
@@ -1630,7 +1637,7 @@ struct ContentView: View {
                             preview = PreviewRequest(list: list, index: i)
                         }
                     },
-                    onRefresh: { await model.refresh(.incremental) },
+                    onRefresh: { await model.refresh(.incremental, clearHidden: true) },
                     onAutoSelectDuplicates: autoSelectDuplicates
                 )
                 .tag(Optional(f))
@@ -1960,6 +1967,21 @@ struct ScrollOffsetPref: PreferenceKey {
 
 final class FrameStore { var frames: [String: CGRect] = [:] }
 
+final class ScrollTracker {
+    var prevOffsetY: CGFloat = 0
+    var lastReportedFraction: CGFloat = -1
+    var contentHeight: CGFloat = 1
+    var viewportHeight: CGFloat = 1
+}
+
+final class ThumbnailCache {
+    static let shared: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 1200
+        return c
+    }()
+}
+
 struct GridPage: View {
     let filter: MediaFilter
     let sections: [SectionData]
@@ -1974,10 +1996,8 @@ struct GridPage: View {
     let onAutoSelectDuplicates: () -> Void
 
     @State private var store = FrameStore()
+    @State private var tracker = ScrollTracker()
     @State private var dragAdds: Bool?
-    @State private var prevOffsetY: CGFloat = 0
-    @State private var contentHeight: CGFloat = 1
-    @State private var viewportHeight: CGFloat = 1
     @State private var scrollFraction: CGFloat = 0
     @State private var scrubTargetID: String?
 
@@ -2063,15 +2083,12 @@ struct GridPage: View {
                                 .coordinateSpace(name: "grid")
                                 .onPreferenceChange(FramePref.self) { store.frames = $0 }
                                 .simultaneousGesture(
-                                    DragGesture(minimumDistance: 12, coordinateSpace: .named("grid"))
+                                    DragGesture(minimumDistance: 14, coordinateSpace: .named("grid"))
                                         .onChanged { drag in
-                                            guard selecting else { return }
                                             if !dragSelecting {
-                                                // Only lock into horizontal drag-select if swipe is clearly horizontal;
-                                                // vertical drags pass straight through to ScrollView so you can scroll up/down freely!
                                                 let dx = abs(drag.translation.width)
                                                 let dy = abs(drag.translation.height)
-                                                guard dx > dy * 1.35 && dx > 14 else { return }
+                                                guard dx > dy * 1.45 && dx > 16 else { return }
                                                 dragSelecting = true
                                                 applyDrag(at: drag.startLocation)
                                             }
@@ -2080,36 +2097,42 @@ struct GridPage: View {
                                         .onEnded { _ in
                                             dragSelecting = false
                                             dragAdds = nil
-                                        }
+                                        },
+                                    including: selecting ? .all : .none
                                 )
                             }
                         }
                         .background(
                             GeometryReader { contentGeo in
                                 Color.clear
-                                    .onAppear { contentHeight = max(contentGeo.size.height, 1) }
+                                    .onAppear { tracker.contentHeight = max(contentGeo.size.height, 1) }
                                     .onChange(of: contentGeo.size.height) { _, h in
-                                        contentHeight = max(h, 1)
+                                        tracker.contentHeight = max(h, 1)
                                     }
                             }
                         )
                     }
                     .coordinateSpace(name: "scroll")
                     .onPreferenceChange(ScrollOffsetPref.self) { minY in
-                        let delta = minY - prevOffsetY
-                        if abs(delta) > 8 {
-                            if minY < -20 && delta < 0 {
+                        let delta = minY - tracker.prevOffsetY
+                        if abs(delta) > 12 {
+                            if minY < -24 && delta < 0 {
                                 onScrollDirection(true)
-                            } else if delta > 4 || minY >= -10 {
+                            } else if delta > 6 || minY >= -10 {
                                 onScrollDirection(false)
                             }
-                            prevOffsetY = minY
+                            tracker.prevOffsetY = minY
                         }
-                        let maxScroll = max(contentHeight - viewportHeight, 1)
-                        scrollFraction = min(max(-minY / maxScroll, 0), 1)
+                        if flat.count > 40 {
+                            let maxScroll = max(tracker.contentHeight - tracker.viewportHeight, 1)
+                            let nextFraction = min(max(-minY / maxScroll, 0), 1)
+                            if abs(nextFraction - tracker.lastReportedFraction) >= 0.015 {
+                                tracker.lastReportedFraction = nextFraction
+                                scrollFraction = nextFraction
+                            }
+                        }
                     }
                     .scrollDisabled(selecting && dragSelecting)
-                    
                     .refreshable { await onRefresh() }
 
                     if flat.count > 40 {
@@ -2118,6 +2141,7 @@ struct GridPage: View {
                             scrollFraction: scrollFraction,
                             currentLabel: currentScrubLabel
                         ) { fraction in
+                            tracker.lastReportedFraction = fraction
                             scrollFraction = fraction
                             let all = flat
                             guard !all.isEmpty else { return }
@@ -2132,8 +2156,8 @@ struct GridPage: View {
                         .padding(.bottom, selecting ? 72 : 8)
                     }
                 }
-                .onAppear { viewportHeight = max(outerGeo.size.height, 1) }
-                .onChange(of: outerGeo.size.height) { _, h in viewportHeight = max(h, 1) }
+                .onAppear { tracker.viewportHeight = max(outerGeo.size.height, 1) }
+                .onChange(of: outerGeo.size.height) { _, h in tracker.viewportHeight = max(h, 1) }
             }
         }
     }
@@ -2143,7 +2167,8 @@ struct GridPage: View {
     }
 
     private func cell(_ item: MediaItem) -> some View {
-        Cell(item: item, selecting: selecting, selected: selection.contains(item.id))
+        Cell(item: item, selecting: selecting, selected: selecting && selection.contains(item.id))
+            .equatable()
             .background {
                 if selecting {
                     GeometryReader { proxy in
@@ -2213,11 +2238,19 @@ struct GridPage: View {
 
 // MARK: - Grid cell
 
-struct Cell: View {
+struct Cell: View, Equatable {
     let item: MediaItem
     let selecting: Bool
     let selected: Bool
     var tag: String? = nil
+
+    static func == (lhs: Cell, rhs: Cell) -> Bool {
+        lhs.item.id == rhs.item.id &&
+        lhs.item.size == rhs.item.size &&
+        lhs.selecting == rhs.selecting &&
+        lhs.selected == rhs.selected &&
+        lhs.tag == rhs.tag
+    }
 
     private var compactSizeText: String {
         if item.size == 0 && item.total > 0 { return "iCloud" }
@@ -2313,7 +2346,7 @@ struct Cell: View {
     }
 }
 
-/// High-sharpness grid thumbnail loader (requests highQualityFormat on crisp 360px target)
+/// Cached, responsive grid thumbnail loader for silky-smooth scrolling
 struct Thumbnail: View {
     let asset: PHAsset
     @State private var image: UIImage?
@@ -2321,23 +2354,29 @@ struct Thumbnail: View {
 
     var body: some View {
         ZStack {
-            if let image {
+            if let image = image ?? ThumbnailCache.shared.object(forKey: asset.localIdentifier as NSString) {
                 Image(uiImage: image).resizable().scaledToFill()
             }
         }
         .onAppear {
-            guard image == nil else { return }
+            let key = asset.localIdentifier as NSString
+            if let cached = ThumbnailCache.shared.object(forKey: key) {
+                if image == nil { image = cached }
+                return
+            }
             let opts = PHImageRequestOptions()
-            opts.deliveryMode = .highQualityFormat
-            opts.resizeMode = .exact
+            opts.deliveryMode = .opportunistic
+            opts.resizeMode = .fast
             opts.isNetworkAccessAllowed = false
             requestID = PHImageManager.default().requestImage(
                 for: asset,
-                targetSize: CGSize(width: 360, height: 360),
+                targetSize: CGSize(width: 280, height: 280),
                 contentMode: .aspectFill,
                 options: opts
             ) { img, _ in
-                if let img { DispatchQueue.main.async { image = img } }
+                guard let img else { return }
+                ThumbnailCache.shared.setObject(img, forKey: key)
+                DispatchQueue.main.async { image = img }
             }
         }
         .onDisappear {
