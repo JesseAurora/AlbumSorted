@@ -45,11 +45,17 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             AD_HOC_CODE_SIGNING_ALLOWED=NO
 
+      - name: Verify Assets.car in built app
+        run: |
+          APP_PATH=$(find build/PhotoCleaner.xcarchive/Products/Applications -name "*.app" -maxdepth 1 | head -n 1)
+          test -n "$APP_PATH"
+          ls -la "$APP_PATH"
+          test -f "$APP_PATH/Assets.car"
+
       - name: Package unsigned .ipa
         run: |
           mkdir -p build/ipa/Payload
           APP_PATH=$(find build/PhotoCleaner.xcarchive/Products/Applications -name "*.app" -maxdepth 1 | head -n 1)
-          test -n "$APP_PATH"
           cp -R "$APP_PATH" build/ipa/Payload/
           cd build/ipa
           zip -qry ../PhotoCleaner-unsigned.ipa Payload
