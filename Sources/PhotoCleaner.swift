@@ -1469,7 +1469,7 @@ struct ContentView: View {
             }
             .navigationTitle("Photo Cleaner")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { toolbarContent }
+            .toolbar(hideTopChrome ? .hidden : .visible, for: .navigationBar)
             .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
             .safeAreaInset(edge: .bottom) { if selecting { selectionBar } }
             .task { await model.refresh(.launch(autoRefresh: refreshOnLaunch)) }
@@ -1568,7 +1568,7 @@ struct ContentView: View {
                     selecting: $selecting,
                     selection: $selection,
                     dragSelecting: $dragSelecting,
-                    topInset: 54,
+                    topInset: hideTopChrome ? 8 : 54,
                     onScrollDirection: { isScrollingDown in
                         if hideTopChrome != isScrollingDown {
                             withAnimation(.spring(duration: 0.28)) {
@@ -1799,74 +1799,57 @@ struct ContentView: View {
 
 // MARK: - Interactive Liquid Glass Fast Scroller
 
-/// Scroll position shared with the scroller only, so updating it every frame never re-renders the whole grid.
-final class ScrollState: ObservableObject {
-    @Published var fraction: CGFloat = 0
-}
-
-/// Plain reference type: mutating it does not invalidate any view.
-final class ScrollTracker {
-    var lastY: CGFloat = 0
-    var accum: CGFloat = 0
-}
-
 struct FastScroller: View {
-    let items: [MediaItem]
-    @ObservedObject var state: ScrollState
+    let itemCount: Int
+    let scrollFraction: CGFloat
+    let currentLabel: String
     let onScrub: (CGFloat) -> Void
 
     @State private var isTouching = false
     @State private var dragFraction: CGFloat = 0
 
-    private func label(for f: CGFloat) -> String {
-        guard !items.isEmpty else { return "" }
-        let idx = min(max(Int(f * CGFloat(items.count - 1)), 0), items.count - 1)
-        let it = items[idx]
-        if it.date != .distantPast {
-            return it.date.formatted(.dateTime.month(.abbreviated).year())
-        }
-        return formatBytes(it.size)
-    }
-
     var body: some View {
         GeometryReader { geo in
-            let trackH = max(geo.size.height - 36, 1)
-            let f = isTouching ? dragFraction : min(max(state.fraction, 0), 1)
-            let y = 18 + f * trackH
-            let thumbH: CGFloat = isTouching ? 58 : 36
-            let thumbW: CGFloat = isTouching ? 18 : 7
+            let height = max(geo.size.height - 36, 1)
+            let activeFraction = isTouching ? dragFraction : min(max(scrollFraction, 0), 1)
+            let yPos = 18 + activeFraction * height
+            let touchWidth: CGFloat = isTouching ? 44 : 26
 
-            ZStack(alignment: .topTrailing) {
+            ZStack(alignment: .trailing) {
+                // Track indicator when touching
                 if isTouching {
                     Capsule()
                         .fill(.ultraThinMaterial)
-                        .frame(width: 10, height: trackH)
-                        .overlay { Capsule().strokeBorder(Color.white.opacity(0.45), lineWidth: 0.7) }
-                        .padding(.trailing, 10)
-                        .offset(y: 18)
-                        .allowsHitTesting(false)
-
-                    let text = label(for: f)
-                    if !text.isEmpty {
-                        Text(text)
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .liquidGlass(cornerRadius: 16)
-                            .padding(.trailing, 48)
-                            .offset(y: y - 16)
-                            .allowsHitTesting(false)
-                    }
+                        .frame(width: 10, height: height)
+                        .overlay {
+                            Capsule().strokeBorder(Color.white.opacity(0.45), lineWidth: 0.7)
+                        }
+                        .position(x: geo.size.width - 14, y: 18 + height / 2)
+                        .transition(.opacity)
                 }
 
-                // Thumb: grows when touched. Purely visual (never blocks touches).
+                // Floating date/size bubble when scrubbing
+                if isTouching && !currentLabel.isEmpty {
+                    Text(currentLabel)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .liquidGlass(cornerRadius: 16)
+                        .position(x: geo.size.width - 96, y: yPos)
+                        .transition(.scale(scale: 0.85).combined(with: .opacity))
+                }
+
+                // Thumb handle: grows significantly larger when touched
                 Capsule()
                     .fill(.regularMaterial)
-                    .frame(width: thumbW, height: thumbH)
+                    .frame(width: isTouching ? 18 : 7, height: isTouching ? 58 : 36)
                     .overlay {
-                        Capsule().strokeBorder(Color.white.opacity(isTouching ? 0.85 : 0.5),
-                                               lineWidth: isTouching ? 1.2 : 0.7)
+                        Capsule()
+                            .strokeBorder(
+                                Color.white.opacity(isTouching ? 0.85 : 0.5),
+                                lineWidth: isTouching ? 1.2 : 0.7
+                            )
                     }
                     .overlay {
                         if isTouching {
@@ -1878,30 +1861,34 @@ struct FastScroller: View {
                         }
                     }
                     .shadow(color: Color.black.opacity(isTouching ? 0.25 : 0.12), radius: isTouching ? 10 : 4, y: 2)
-                    .padding(.trailing, isTouching ? 6 : 4)
-                    .offset(y: y - thumbH / 2)
-                    .allowsHitTesting(false)
+                    .position(x: geo.size.width - (isTouching ? 14 : 8), y: yPos)
 
-                // Touch target = only the area around the thumb, so scrolling anywhere else is never intercepted.
+                // Dedicated narrow right-edge touch target so center/left vertical scrolling is never intercepted
                 Color.clear
-                    .frame(width: 34, height: 76)
+                    .frame(width: touchWidth, height: geo.size.height)
                     .contentShape(Rectangle())
-                    .offset(y: y - 38)
+                    .position(x: geo.size.width - touchWidth / 2, y: geo.size.height / 2)
                     .gesture(
-                        DragGesture(minimumDistance: 0, coordinateSpace: .named("fastScroller"))
+                        DragGesture(minimumDistance: 0)
                             .onChanged { val in
-                                if !isTouching { isTouching = true }
-                                let c = min(max((val.location.y - 18) / trackH, 0), 1)
-                                dragFraction = c
-                                onScrub(c)
+                                if !isTouching {
+                                    withAnimation(.spring(duration: 0.22, bounce: 0.25)) {
+                                        isTouching = true
+                                    }
+                                }
+                                let raw = (val.location.y - 18) / height
+                                let clamped = min(max(raw, 0), 1)
+                                dragFraction = clamped
+                                onScrub(clamped)
                             }
-                            .onEnded { _ in isTouching = false }
+                            .onEnded { _ in
+                                withAnimation(.spring(duration: 0.28)) {
+                                    isTouching = false
+                                }
+                            }
                     )
             }
-            .frame(width: geo.size.width, height: geo.size.height, alignment: .topTrailing)
-            .animation(.spring(duration: 0.22, bounce: 0.2), value: isTouching)
         }
-        .coordinateSpace(name: "fastScroller")
         .padding(.vertical, 8)
     }
 }
@@ -1912,6 +1899,13 @@ struct FramePref: PreferenceKey {
     static var defaultValue: [String: CGRect] = [:]
     static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
         value.merge(nextValue()) { $1 }
+    }
+}
+
+struct ScrollOffsetPref: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
     }
 }
 
@@ -1932,148 +1926,142 @@ struct GridPage: View {
 
     @State private var store = FrameStore()
     @State private var dragAdds: Bool?
-    @State private var tracker = ScrollTracker()
-    @StateObject private var scrollState = ScrollState()
+    @State private var prevOffsetY: CGFloat = 0
+    @State private var contentHeight: CGFloat = 1
+    @State private var viewportHeight: CGFloat = 1
+    @State private var scrollFraction: CGFloat = 0
     @State private var scrubTargetID: String?
-
-    /// True only while the long-press-then-drag selection gesture is really in progress.
-    /// SwiftUI resets it automatically when the finger lifts or the gesture is cancelled,
-    /// so scrolling can never stay locked.
-    @GestureState private var selectGestureActive = false
 
     private let columns = [GridItem(.adaptive(minimum: 112), spacing: 1.5)]
 
     private var flat: [MediaItem] { sections.flatMap(\.items) }
 
-    private func summaryText(for all: [MediaItem]) -> String {
+    private var summary: String {
+        let all = flat
         let bytes = all.reduce(Int64(0)) { $0 + $1.size }
         return "\(all.count) items · \(formatBytes(bytes))\(SizeMode.countICloud ? " incl. iCloud" : " on this iPhone")"
     }
 
-    /// Hide the top chips after scrolling down ~48 pt, show them again after scrolling up ~24 pt.
-    /// Never changes layout, so it cannot fight the finger.
-    private func handleScroll(_ y: CGFloat) {
-        let t = tracker
-        let d = y - t.lastY
-        t.lastY = y
-        if y <= 4 { t.accum = 0; onScrollDirection(false); return }
-        if (d > 0) != (t.accum > 0) { t.accum = 0 }
-        t.accum += d
-        if t.accum > 48 { onScrollDirection(true) }
-        else if t.accum < -24 { onScrollDirection(false) }
+    private var currentScrubLabel: String {
+        let all = flat
+        guard !all.isEmpty else { return "" }
+        let idx = min(max(Int(scrollFraction * CGFloat(all.count - 1)), 0), all.count - 1)
+        let it = all[idx]
+        if it.date != .distantPast {
+            return it.date.formatted(.dateTime.month(.abbreviated).year())
+        }
+        return formatBytes(it.size)
     }
 
     var body: some View {
-        let all = flat
-        ScrollViewReader { scrollProxy in
-            ZStack(alignment: .trailing) {
-                ScrollView(.vertical) {
-                    VStack(spacing: 0) {
-                        Color.clear.frame(height: topInset)
+        GeometryReader { outerGeo in
+            ScrollViewReader { scrollProxy in
+                ZStack(alignment: .trailing) {
+                    ScrollView(.vertical, showsIndicators: true) {
+                        VStack(spacing: 0) {
+                            Color.clear
+                                .frame(height: topInset)
+                                .background(
+                                    GeometryReader { geo in
+                                        Color.clear.preference(
+                                            key: ScrollOffsetPref.self,
+                                            value: geo.frame(in: .named("scroll")).minY
+                                        )
+                                    }
+                                )
 
-                        Text(summaryText(for: all))
-                            .font(.caption2).foregroundStyle(.secondary)
-                            .padding(.vertical, 4)
+                            Text(summary)
+                                .font(.caption2).foregroundStyle(.secondary)
+                                .padding(.vertical, 4)
 
-                        if filter == .blurry || filter == .duplicates { analysisBanner }
-                        if filter == .duplicates && !model.dupGroups.isEmpty {
-                            Button {
-                                onAutoSelectDuplicates()
-                            } label: {
-                                Label("Auto-select extras (keeps largest)",
-                                      systemImage: "checkmark.circle")
-                                    .font(.caption.weight(.semibold))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .liquidGlass(cornerRadius: 12)
+                            if filter == .blurry || filter == .duplicates { analysisBanner }
+                            if filter == .duplicates && !model.dupGroups.isEmpty {
+                                Button {
+                                    onAutoSelectDuplicates()
+                                } label: {
+                                    Label("Auto-select extras (keeps largest)",
+                                          systemImage: "checkmark.circle")
+                                        .font(.caption.weight(.semibold))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .liquidGlass(cornerRadius: 12)
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.bottom, 6)
                             }
-                            .buttonStyle(.plain)
-                            .padding(.bottom, 6)
-                        }
 
-                        if all.isEmpty {
-                            emptyState.padding(.top, 60)
-                        } else {
-                            LazyVGrid(columns: columns, spacing: 1.5) {
-                                ForEach(sections) { sec in
-                                    Section {
-                                        ForEach(sec.items) { item in
-                                            cell(item, all: all)
-                                                .id(item.id)
-                                        }
-                                    } header: {
-                                        if let t = sec.title {
-                                            Text(t)
-                                                .font(.caption.weight(.semibold))
-                                                .frame(maxWidth: .infinity, alignment: .leading)
-                                                .padding(.horizontal, 10).padding(.vertical, 5)
-                                                .background(.ultraThinMaterial)
+                            if flat.isEmpty {
+                                emptyState.padding(.top, 60)
+                            } else {
+                                LazyVGrid(columns: columns, spacing: 1.5) {
+                                    ForEach(sections) { sec in
+                                        Section {
+                                            ForEach(sec.items) { item in
+                                                cell(item)
+                                                    .id(item.id)
+                                            }
+                                        } header: {
+                                            if let t = sec.title {
+                                                Text(t)
+                                                    .font(.caption.weight(.semibold))
+                                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                                    .padding(.horizontal, 10).padding(.vertical, 5)
+                                                    .background(.ultraThinMaterial)
+                                            }
                                         }
                                     }
                                 }
                             }
-                            .coordinateSpace(name: "grid")
-                            .onPreferenceChange(FramePref.self) { store.frames = $0 }
-                            // Long-press, then drag across tiles to select many at once.
-                            .simultaneousGesture(
-                                LongPressGesture(minimumDuration: 0.35)
-                                    .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named("grid")))
-                                    .updating($selectGestureActive) { value, state, _ in
-                                        if case .second(true, _) = value { state = true }
-                                    }
-                                    .onChanged { value in
-                                        if case .second(true, let drag) = value {
-                                            if !selecting { selecting = true }
-                                            dragSelecting = true
-                                            if let p = drag?.location { applyDrag(at: p) }
-                                        }
-                                    }
-                                    .onEnded { _ in
-                                        dragSelecting = false
-                                        dragAdds = nil
-                                    }
-                            )
                         }
+                        .background(
+                            GeometryReader { contentGeo in
+                                Color.clear
+                                    .onAppear { contentHeight = max(contentGeo.size.height, 1) }
+                                    .onChange(of: contentGeo.size.height) { _, h in
+                                        contentHeight = max(h, 1)
+                                    }
+                            }
+                        )
                     }
-                }
-                .scrollIndicators(all.count > 40 ? .hidden : .automatic)
-                .scrollDisabled(dragSelecting)
-                .refreshable { await onRefresh() }
-                // Safety nets: scrolling is always unlocked when the gesture ends / selection mode closes.
-                .onChange(of: selectGestureActive) { _, active in
-                    if !active { dragSelecting = false; dragAdds = nil }
-                }
-                .onChange(of: selecting) { _, s in
-                    if !s { dragSelecting = false; dragAdds = nil }
-                }
-                .onDisappear { dragSelecting = false }
-                // Scroll direction (hide / show chips)
-                .onScrollGeometryChange(for: CGFloat.self) { g in
-                    g.contentOffset.y + g.contentInsets.top
-                } action: { _, y in
-                    handleScroll(y)
-                }
-                // Scroll position for the fast scroller thumb
-                .onScrollGeometryChange(for: CGFloat.self) { g in
-                    let range = g.contentSize.height + g.contentInsets.top + g.contentInsets.bottom - g.containerSize.height
-                    return range > 1 ? (g.contentOffset.y + g.contentInsets.top) / range : 0
-                } action: { _, f in
-                    scrollState.fraction = min(max(f, 0), 1)
-                }
+                    .coordinateSpace(name: "scroll")
+                    .onPreferenceChange(ScrollOffsetPref.self) { minY in
+                        let delta = minY - prevOffsetY
+                        if abs(delta) > 8 {
+                            if minY < -20 && delta < 0 {
+                                onScrollDirection(true)
+                            } else if delta > 4 || minY >= -10 {
+                                onScrollDirection(false)
+                            }
+                            prevOffsetY = minY
+                        }
+                        let maxScroll = max(contentHeight - viewportHeight, 1)
+                        scrollFraction = min(max(-minY / maxScroll, 0), 1)
+                    }
+                    
+                    .refreshable { await onRefresh() }
 
-                if all.count > 40 {
-                    FastScroller(items: all, state: scrollState) { fraction in
-                        guard !all.isEmpty else { return }
-                        let idx = min(max(Int(fraction * CGFloat(all.count - 1)), 0), all.count - 1)
-                        let targetID = all[idx].id
-                        if targetID != scrubTargetID {
-                            scrubTargetID = targetID
-                            scrollProxy.scrollTo(targetID, anchor: .top)
+                    if flat.count > 40 {
+                        FastScroller(
+                            itemCount: flat.count,
+                            scrollFraction: scrollFraction,
+                            currentLabel: currentScrubLabel
+                        ) { fraction in
+                            scrollFraction = fraction
+                            let all = flat
+                            guard !all.isEmpty else { return }
+                            let idx = min(max(Int(fraction * CGFloat(all.count - 1)), 0), all.count - 1)
+                            let targetID = all[idx].id
+                            if targetID != scrubTargetID {
+                                scrubTargetID = targetID
+                                scrollProxy.scrollTo(targetID, anchor: .top)
+                            }
                         }
+                        .padding(.top, topInset)
+                        .padding(.bottom, selecting ? 72 : 8)
                     }
-                    .padding(.top, topInset)
-                    .padding(.bottom, selecting ? 72 : 8)
                 }
+                .onAppear { viewportHeight = max(outerGeo.size.height, 1) }
+                .onChange(of: outerGeo.size.height) { _, h in viewportHeight = max(h, 1) }
             }
         }
     }
@@ -2082,21 +2070,21 @@ struct GridPage: View {
         (model.analyzing, model.analysisDone, model.analysisTotal)
     }
 
-    private func cell(_ item: MediaItem, all: [MediaItem]) -> some View {
+    private func cell(_ item: MediaItem) -> some View {
         Cell(item: item, selecting: selecting, selected: selection.contains(item.id))
-            .background(
-                GeometryReader { proxy in
-                    Color.clear.preference(
-                        key: FramePref.self,
-                        value: [item.id: proxy.frame(in: .named("grid"))]
-                    )
-                }
-            )
             .onTapGesture {
                 if selecting {
                     if selection.contains(item.id) { selection.remove(item.id) } else { selection.insert(item.id) }
                 } else {
-                    onOpen(item, all)
+                    onOpen(item, flat)
+                }
+            }
+            .onLongPressGesture(minimumDuration: 0.35) {
+                if !selecting { selecting = true }
+                if selection.contains(item.id) {
+                    selection.remove(item.id)
+                } else {
+                    selection.insert(item.id)
                 }
             }
     }

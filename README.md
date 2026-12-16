@@ -1,9 +1,12 @@
-# Photo Cleaner
+# PhotoCleaner — GitHub Actions Package
 
-1. Push this folder to a GitHub repo (branch `main`), keeping `.github/` at the root.
-2. Open the **Actions** tab -> **Build iOS app** -> wait for it to finish (or **Run workflow**).
-3. Download the artifact **PhotoCleaner-unsigned-ipa** (a zip containing `PhotoCleaner-unsigned.ipa`).
-4. Install: re-sign the IPA with AltStore / SideStore / Sideloadly using your Apple ID.
+This package contains:
+- `Sources/PhotoCleaner.swift` — Updated SwiftUI app source with vertical grid scrolling fixed.
+- `.github/workflows/build-ipa.yml` — GitHub Actions workflow that builds and packages an unsigned `.ipa` artifact on `macos-latest`.
+- `project.yml` — Optional XcodeGen specification if your repository does not already commit `PhotoCleaner.xcodeproj`.
 
-Change the bundle id in `project.yml` (`PRODUCT_BUNDLE_IDENTIFIER`) to your own.
-App icon: `PhotoCleaner/Assets.xcassets/AppIcon.appiconset/icon-1024.png`.
+## How to use with GitHub Actions
+
+1. Extract this `.zip` into your repository root (keep `Sources/PhotoCleaner.swift` and `.github/workflows/build-ipa.yml`).
+2. Push to GitHub and open the **Actions** tab.
+3. Run **Build PhotoCleaner IPA** and download the `PhotoCleaner-IPA` artifact once the job succeeds.

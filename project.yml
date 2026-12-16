@@ -2,29 +2,18 @@ name: PhotoCleaner
 options:
   bundleIdPrefix: com.example
   deploymentTarget:
-    iOS: "18.0"
-settings:
-  base:
-    SWIFT_VERSION: "5.0"          # Swift 5 language mode
+    iOS: "17.0"
 targets:
   PhotoCleaner:
     type: application
     platform: iOS
     sources:
-      - PhotoCleaner
-    info:
-      path: PhotoCleaner/Info.plist
-      properties:
-        CFBundleDisplayName: Photo Cleaner
-        UILaunchScreen: {}
-        UISupportedInterfaceOrientations:
-          - UIInterfaceOrientationPortrait
-        NSPhotoLibraryUsageDescription: Photo Cleaner reads your library to show sizes, blurry photos and duplicates.
-        NSPhotoLibraryAddUsageDescription: Photo Cleaner saves compressed or converted copies to your library.
+      - path: Sources
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.photocleaner
-        TARGETED_DEVICE_FAMILY: "1"
-        MARKETING_VERSION: "1.0"
-        CURRENT_PROJECT_VERSION: "1"
-        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.PhotoCleaner
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_NSPhotoLibraryUsageDescription: "PhotoCleaner needs access to your photo library to inspect sizes, find duplicates or blurry photos, and clean up media."
+        INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: "PhotoCleaner saves compressed photos, Live Photo exports, and cleaned copies to your library."
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
