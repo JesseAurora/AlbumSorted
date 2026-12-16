@@ -573,6 +573,16 @@ final class LibraryModel: ObservableObject {
     @Published var analysisVersion = 0
     @Published var dupGroups: [[MediaItem]] = []
     @Published var hiddenIDs: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "hiddenMediaIDs") ?? [])
+    var lastScrollIDs: [String: String] = (UserDefaults.standard.dictionary(forKey: "lastScrollIDs") as? [String: String]) ?? [:]
+
+    func saveScrollPosition(filter: MediaFilter, itemID: String?) {
+        if let itemID {
+            lastScrollIDs[filter.rawValue] = itemID
+        } else {
+            lastScrollIDs.removeValue(forKey: filter.rawValue)
+        }
+        UserDefaults.standard.set(lastScrollIDs, forKey: "lastScrollIDs")
+    }
 
     private(set) var recs: [String: Rec] = [:]
     private(set) var hasLoadedOnce = false
@@ -1367,7 +1377,7 @@ struct ContentView: View {
     @AppStorage("hasSeenIntroGuide") private var hasSeenIntroGuide = false
     @State private var showIntroGuide = false
 
-    @State private var pageID: MediaFilter? = .all
+    @State private var pageID: MediaFilter? = MediaFilter(rawValue: UserDefaults.standard.string(forKey: "lastActiveTab") ?? "") ?? .all
     @State private var sortKey: SortKey = .size
     @State private var descending = true
     @State private var cache = ListCache()
@@ -1447,7 +1457,13 @@ struct ContentView: View {
     }
 
     private var selectedBytes: Int64 {
-        selection.reduce(Int64(0)) { $0 + (model.recs[$1]?.size ?? 0) }
+        if cache.byIDVersion != model.version {
+            cache.byID = Dictionary(model.items.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+            cache.byIDVersion = model.version
+        }
+        return selection.reduce(Int64(0)) { acc, id in
+            acc + (cache.byID[id]?.size ?? model.recs[id]?.size ?? 0)
+        }
     }
 
     // MARK: Body
@@ -1474,17 +1490,6 @@ struct ContentView: View {
                                     ProgressView(value: model.progress)
                                     Text("Measuring new items… \(Int(model.progress * 100))%")
                                         .font(.caption2).foregroundStyle(.secondary)
-                                }
-                                .padding(.horizontal, 14).padding(.vertical, 8)
-                                .liquidGlass(cornerRadius: 16)
-                                .padding(.horizontal, 12)
-                            } else if model.pendingCount > 0 {
-                                HStack {
-                                    Text("\(model.pendingCount) new items")
-                                        .font(.footnote)
-                                    Spacer()
-                                    Button("Refresh") { Task { await model.refresh(.incremental, clearHidden: true) } }
-                                        .font(.footnote.weight(.semibold))
                                 }
                                 .padding(.horizontal, 14).padding(.vertical, 8)
                                 .liquidGlass(cornerRadius: 16)
@@ -1516,6 +1521,9 @@ struct ContentView: View {
                 }
             }
             .onChange(of: pageID) { _, new in
+                if let new {
+                    UserDefaults.standard.set(new.rawValue, forKey: "lastActiveTab")
+                }
                 withAnimation(.spring(duration: 0.28)) {
                     hideTopChrome = false
                 }
@@ -1668,6 +1676,23 @@ struct ContentView: View {
             }
         }
         ToolbarItemGroup(placement: .topBarTrailing) {
+            if model.pendingCount > 0 && !model.isLoading {
+                Button {
+                    Task { await model.refresh(.incremental, clearHidden: true) }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption2.weight(.bold))
+                        Text("\(model.pendingCount) new")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
             Button(selecting ? "Done" : "Select") {
                 withAnimation(.spring(duration: 0.25)) {
                     selecting.toggle()
@@ -2000,6 +2025,9 @@ struct GridPage: View {
     @State private var dragAdds: Bool?
     @State private var scrollFraction: CGFloat = 0
     @State private var scrubTargetID: String?
+    @State private var showBackToTop = false
+    @State private var didRestoreScroll = false
+    @State private var saveScrollTask: Task<Void, Never>?
 
     private let columns = [GridItem(.adaptive(minimum: 112), spacing: 1.5)]
 
@@ -2030,6 +2058,7 @@ struct GridPage: View {
                         VStack(spacing: 0) {
                             Color.clear
                                 .frame(height: topInset)
+                                .id("top-anchor")
                                 .background(
                                     GeometryReader { geo in
                                         Color.clear.preference(
@@ -2081,7 +2110,6 @@ struct GridPage: View {
                                     }
                                 }
                                 .coordinateSpace(name: "grid")
-                                .onPreferenceChange(FramePref.self) { store.frames = $0 }
                                 .simultaneousGesture(
                                     DragGesture(minimumDistance: 14, coordinateSpace: .named("grid"))
                                         .onChanged { drag in
@@ -2123,17 +2151,51 @@ struct GridPage: View {
                             }
                             tracker.prevOffsetY = minY
                         }
-                        if flat.count > 40 {
-                            let maxScroll = max(tracker.contentHeight - tracker.viewportHeight, 1)
-                            let nextFraction = min(max(-minY / maxScroll, 0), 1)
-                            if abs(nextFraction - tracker.lastReportedFraction) >= 0.015 {
-                                tracker.lastReportedFraction = nextFraction
-                                scrollFraction = nextFraction
+                        let shouldShowTopBtn = minY < -260
+                        if showBackToTop != shouldShowTopBtn {
+                            withAnimation(.spring(duration: 0.25)) {
+                                showBackToTop = shouldShowTopBtn
                             }
+                        }
+                        let maxScroll = max(tracker.contentHeight - tracker.viewportHeight, 1)
+                        let nextFraction = min(max(-minY / maxScroll, 0), 1)
+                        if abs(nextFraction - tracker.lastReportedFraction) >= 0.015 {
+                            tracker.lastReportedFraction = nextFraction
+                            scrollFraction = nextFraction
+                            scheduleSaveScroll(fraction: nextFraction)
                         }
                     }
                     .scrollDisabled(selecting && dragSelecting)
                     .refreshable { await onRefresh() }
+
+                    if showBackToTop {
+                        VStack {
+                            Spacer()
+                            HStack {
+                                Button {
+                                    saveScrollTask?.cancel()
+                                    model.saveScrollPosition(filter: filter, itemID: nil)
+                                    tracker.lastReportedFraction = 0
+                                    scrollFraction = 0
+                                    withAnimation(.spring(duration: 0.35)) {
+                                        scrollProxy.scrollTo("top-anchor", anchor: .top)
+                                        showBackToTop = false
+                                    }
+                                } label: {
+                                    Image(systemName: "arrow.up")
+                                        .font(.subheadline.weight(.bold))
+                                        .foregroundStyle(.primary)
+                                        .frame(width: 42, height: 42)
+                                        .liquidGlass(cornerRadius: 21)
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.leading, 16)
+                                .padding(.bottom, selecting ? 78 : 16)
+                                Spacer()
+                            }
+                        }
+                        .transition(.scale(scale: 0.8).combined(with: .opacity))
+                    }
 
                     if flat.count > 40 {
                         FastScroller(
@@ -2150,13 +2212,20 @@ struct GridPage: View {
                             if targetID != scrubTargetID {
                                 scrubTargetID = targetID
                                 scrollProxy.scrollTo(targetID, anchor: .top)
+                                model.saveScrollPosition(filter: filter, itemID: targetID)
                             }
                         }
                         .padding(.top, topInset)
                         .padding(.bottom, selecting ? 72 : 8)
                     }
                 }
-                .onAppear { tracker.viewportHeight = max(outerGeo.size.height, 1) }
+                .onAppear {
+                    tracker.viewportHeight = max(outerGeo.size.height, 1)
+                    restoreSavedScrollIfNeeded(using: scrollProxy)
+                }
+                .onChange(of: flat.count) { _, _ in
+                    restoreSavedScrollIfNeeded(using: scrollProxy)
+                }
                 .onChange(of: outerGeo.size.height) { _, h in tracker.viewportHeight = max(h, 1) }
             }
         }
@@ -2169,17 +2238,8 @@ struct GridPage: View {
     private func cell(_ item: MediaItem) -> some View {
         Cell(item: item, selecting: selecting, selected: selecting && selection.contains(item.id))
             .equatable()
-            .background {
-                if selecting {
-                    GeometryReader { proxy in
-                        Color.clear.preference(
-                            key: FramePref.self,
-                            value: [item.id: proxy.frame(in: .named("grid"))]
-                        )
-                    }
-                }
-            }
             .onTapGesture {
+                model.saveScrollPosition(filter: filter, itemID: item.id)
                 if selecting {
                     if selection.contains(item.id) { selection.remove(item.id) } else { selection.insert(item.id) }
                 } else {
@@ -2197,9 +2257,50 @@ struct GridPage: View {
     }
 
     private func applyDrag(at point: CGPoint) {
-        guard let id = store.frames.first(where: { $0.value.contains(point) })?.key else { return }
+        let all = flat
+        guard !all.isEmpty else { return }
+        // Fast hit-test using adaptive square cell geometry in "grid" coordinate space
+        let totalWidth = max(tracker.viewportHeight > 0 ? UIScreen.main.bounds.width : 390, 112)
+        let colCount = max(Int((totalWidth + 1.5) / (112 + 1.5)), 1)
+        let cellSide = (totalWidth - CGFloat(colCount - 1) * 1.5) / CGFloat(colCount)
+        guard point.x >= 0, point.y >= 0 else { return }
+        let col = Int(point.x / (cellSide + 1.5))
+        let row = Int(point.y / (cellSide + 1.5))
+        guard col >= 0, col < colCount, row >= 0 else { return }
+        let idx = row * colCount + col
+        guard all.indices.contains(idx) else { return }
+        let id = all[idx].id
         if dragAdds == nil { dragAdds = !selection.contains(id) }
         if dragAdds == true { selection.insert(id) } else { selection.remove(id) }
+    }
+
+    private func scheduleSaveScroll(fraction: CGFloat) {
+        saveScrollTask?.cancel()
+        saveScrollTask = Task {
+            try? await Task.sleep(for: .milliseconds(280))
+            guard !Task.isCancelled else { return }
+            let all = flat
+            guard !all.isEmpty else { return }
+            if fraction <= 0.01 {
+                model.saveScrollPosition(filter: filter, itemID: nil)
+            } else {
+                let idx = min(max(Int(fraction * CGFloat(all.count - 1)), 0), all.count - 1)
+                model.saveScrollPosition(filter: filter, itemID: all[idx].id)
+            }
+        }
+    }
+
+    private func restoreSavedScrollIfNeeded(using scrollProxy: ScrollViewProxy) {
+        guard !didRestoreScroll else { return }
+        let all = flat
+        guard !all.isEmpty else { return }
+        didRestoreScroll = true
+        guard let savedID = model.lastScrollIDs[filter.rawValue],
+              all.contains(where: { $0.id == savedID }) else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            scrollProxy.scrollTo(savedID, anchor: .top)
+            showBackToTop = true
+        }
     }
 
     @ViewBuilder
