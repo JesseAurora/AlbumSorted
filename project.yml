@@ -7,15 +7,18 @@ targets:
   PhotoCleaner:
     type: application
     platform: iOS
-    sources:
-      - path: Sources
-      - path: Assets.xcassets
+    sources: [Sources]
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.PhotoCleaner
-        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        SWIFT_VERSION: "5.0"
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.photocleaner
+        PRODUCT_NAME: PhotoCleaner
         GENERATE_INFOPLIST_FILE: YES
-        INFOPLIST_KEY_NSPhotoLibraryUsageDescription: "PhotoCleaner needs access to your photo library to inspect sizes, find duplicates or blurry photos, and clean up media."
-        INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: "PhotoCleaner saves compressed photos, Live Photo exports, and cleaned copies to your library."
+        INFOPLIST_KEY_CFBundleDisplayName: Photo Cleaner
+        INFOPLIST_KEY_NSPhotoLibraryUsageDescription: Photo Cleaner reads your library on this iPhone to sort items by storage used and to delete the ones you pick. Nothing leaves your device.
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1"
+        MARKETING_VERSION: "2.0"
+        CURRENT_PROJECT_VERSION: "2"
+        SWIFT_VERSION: "5.0"

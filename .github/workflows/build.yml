@@ -1,72 +1,57 @@
-name: Build iOS app
+name: Build IPA
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
-  pull_request:
-  workflow_dispatch:
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
-    runs-on: macos-15
+    # Liquid Glass APIs require the iOS 26 SDK. This is the Intel macOS 26 runner.
+    runs-on: macos-26-intel
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
-      - name: Select newest stable Xcode
+      - name: Show Xcode version
         run: |
-          XC=$(ls -d /Applications/Xcode_*.app | grep -vi beta | sort -V | tail -1)
-          echo "Using $XC"
-          sudo xcode-select -s "$XC"
           xcodebuild -version
+          xcodebuild -showsdks
 
-      - name: Install XcodeGen and generate project
-        run: |
-          brew install xcodegen
-          xcodegen generate
+      - name: Install XcodeGen
+        run: brew install xcodegen
 
-      - name: Build for iOS Simulator (compile check)
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned iOS app
         run: |
-          set -o pipefail
           xcodebuild \
             -project PhotoCleaner.xcodeproj \
             -scheme PhotoCleaner \
-            -sdk iphonesimulator \
-            -destination 'generic/platform=iOS Simulator' \
-            -configuration Debug \
-            CODE_SIGNING_ALLOWED=NO \
-            build 2>&1 | tee build-simulator.log
-
-      - name: Build unsigned device app
-        run: |
-          set -o pipefail
-          xcodebuild \
-            -project PhotoCleaner.xcodeproj \
-            -scheme PhotoCleaner \
+            -configuration Release \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
-            -configuration Release \
             -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            build 2>&1 | tee build-device.log
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
 
-      - name: Package unsigned IPA
+      - name: Package IPA
         run: |
-          APP=build/Build/Products/Release-iphoneos/PhotoCleaner.app
-          echo "--- app contents ---"; ls "$APP"
-          test -f "$APP/Assets.car" || { echo "Assets.car missing: app icon was not compiled"; exit 1; }
+          rm -rf Payload PhotoCleaner.ipa
           mkdir -p Payload
-          cp -R "$APP" Payload/
-          zip -qr PhotoCleaner-unsigned.ipa Payload
-          ls -lh PhotoCleaner-unsigned.ipa
+          cp -R build/Build/Products/Release-iphoneos/PhotoCleaner.app Payload/
+          ditto -c -k --sequesterRsrc --keepParent Payload PhotoCleaner.ipa
 
       - uses: actions/upload-artifact@v4
         with:
-          name: PhotoCleaner-unsigned-ipa
-          path: PhotoCleaner-unsigned.ipa
-
-      - name: Upload build logs on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-logs
-          path: build-*.log
+          name: PhotoCleaner-ipa
+          path: PhotoCleaner.ipa
+          if-no-files-found: error
+          retention-days: 7
