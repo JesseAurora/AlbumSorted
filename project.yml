@@ -2,10 +2,10 @@ name: PhotoCleaner
 options:
   bundleIdPrefix: com.example
   deploymentTarget:
-    iOS: "26.0"
+    iOS: "18.0"
 settings:
   base:
-    SWIFT_VERSION: "5.0"          # Swift 5 language mode (the code isn't Swift 6 strict-concurrency clean)
+    SWIFT_VERSION: "5.0"          # Swift 5 language mode
 targets:
   PhotoCleaner:
     type: application
