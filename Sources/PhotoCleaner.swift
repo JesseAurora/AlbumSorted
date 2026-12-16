@@ -465,10 +465,19 @@ enum MediaEditor {
         return EditOutcome(newBytes: Int64(heic.count))
     }
 
-    /// Live Photo -> normal HEIC picture, keeping the current shot (the Live Photo's still).
-    /// HEIC stills are saved as they are; anything else (e.g. an edited JPEG) is re-encoded to HEIC.
+    /// Live Photo -> normal compressed HEIC picture (drops the ~3s video AND shrinks the still photo like Shrink).
     static func liveStill(_ asset: PHAsset, keepDate: Bool) async -> EditOutcome? {
         guard let stillRes = resources(asset).still, let data = await readData(stillRes) else { return nil }
+        if let src = CGImageSourceCreateWithData(data as CFData, nil),
+           let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) {
+            let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+            let orientation = props?[kCGImagePropertyOrientation] as? UInt32
+            if let heic = encodeHEIC(cg, quality: 0.65, orientation: orientation),
+               heic.count < data.count {
+                guard await saveNewPhoto(heic, uti: "public.heic", like: asset, keepDate: keepDate) else { return nil }
+                return EditOutcome(newBytes: Int64(heic.count))
+            }
+        }
         let uti = stillRes.uniformTypeIdentifier.lowercased()
         if uti == "public.heic" || uti == "public.heif" {
             guard await saveNewPhoto(data, uti: "public.heic", like: asset, keepDate: keepDate) else { return nil }
@@ -478,7 +487,7 @@ enum MediaEditor {
               let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
         let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
         let orientation = props?[kCGImagePropertyOrientation] as? UInt32
-        guard let heic = encodeHEIC(cg, quality: 0.85, orientation: orientation),
+        guard let heic = encodeHEIC(cg, quality: 0.65, orientation: orientation),
               await saveNewPhoto(heic, uti: "public.heic", like: asset, keepDate: keepDate) else { return nil }
         return EditOutcome(newBytes: Int64(heic.count))
     }
@@ -1215,7 +1224,7 @@ struct LiveEditorMenuModal: View {
                 VStack(spacing: 10) {
                     menuRow(
                         title: "Convert to Normal Picture",
-                        desc: "Keep current shot as space-saving HEIC",
+                        desc: "Remove video & compress still to small HEIC",
                         icon: "photo",
                         tint: .blue
                     ) { onSelect(.liveStill) }
@@ -2053,17 +2062,25 @@ struct GridPage: View {
                                 }
                                 .coordinateSpace(name: "grid")
                                 .onPreferenceChange(FramePref.self) { store.frames = $0 }
-                                .highPriorityGesture(
-                                    DragGesture(minimumDistance: 10, coordinateSpace: .named("grid"))
+                                .simultaneousGesture(
+                                    DragGesture(minimumDistance: 12, coordinateSpace: .named("grid"))
                                         .onChanged { drag in
-                                            dragSelecting = true
+                                            guard selecting else { return }
+                                            if !dragSelecting {
+                                                // Only lock into horizontal drag-select if swipe is clearly horizontal;
+                                                // vertical drags pass straight through to ScrollView so you can scroll up/down freely!
+                                                let dx = abs(drag.translation.width)
+                                                let dy = abs(drag.translation.height)
+                                                guard dx > dy * 1.35 && dx > 14 else { return }
+                                                dragSelecting = true
+                                                applyDrag(at: drag.startLocation)
+                                            }
                                             applyDrag(at: drag.location)
                                         }
                                         .onEnded { _ in
                                             dragSelecting = false
                                             dragAdds = nil
-                                        },
-                                    including: selecting ? .all : .none
+                                        }
                                 )
                             }
                         }
@@ -2341,6 +2358,7 @@ struct PreviewView: View {
     @State private var zoom: CGFloat = 1
     @State private var editRequest: EditRequest?
     @State private var parts: [Part] = []
+    @State private var showDetails = false
     @Environment(\.dismiss) private var dismiss
 
     init(model: LibraryModel, toaster: Toaster, list: [MediaItem], index: Int) {
@@ -2428,100 +2446,135 @@ struct PreviewView: View {
     }
 
     private var topBar: some View {
-        ZStack {
-            HStack {
-                Text("\(min(index + 1, list.count)) / \(list.count)")
-                    .font(.footnote.weight(.semibold))
-                Spacer()
-                HStack(spacing: 8) {
-                    if let d = current?.date, d != .distantPast {
-                        Text(d.formatted(date: .abbreviated, time: .shortened))
-                            .font(.caption)
-                    }
-                    Button { dismiss() } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.white.opacity(0.9))
-                            .frame(width: 24, height: 24)
-                            .background(Color.white.opacity(0.16), in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
+        HStack(spacing: 8) {
+            Text("\(min(index + 1, list.count))/\(list.count)")
+                .font(.caption.weight(.semibold))
+                .monospacedDigit()
+
+            Spacer(minLength: 4)
 
             if let item = current {
-                Text("Total: \(formatBytes(item.size))")
-                    .font(.footnote.weight(.bold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
+                Button {
+                    withAnimation(.spring(duration: 0.22)) { showDetails.toggle() }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(formatBytes(item.size))
+                            .font(.caption.weight(.bold))
+                        if !parts.isEmpty {
+                            Image(systemName: showDetails ? "chevron.up" : "info.circle")
+                                .font(.caption2)
+                                .foregroundStyle(.white.opacity(0.75))
+                        }
+                    }
+                    .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(Color.white.opacity(0.14), in: Capsule())
+                    .background(Color.white.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 6) {
+                if let d = current?.date, d != .distantPast {
+                    Text(d.formatted(date: .abbreviated, time: .shortened))
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.88))
+                        .lineLimit(1)
+                }
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .frame(width: 22, height: 22)
+                        .background(Color.white.opacity(0.14), in: Circle())
+                }
+                .buttonStyle(.plain)
             }
         }
         .foregroundStyle(.white)
-        .padding(.horizontal, 14).padding(.vertical, 9)
-        .liquidGlass(cornerRadius: 20)
-        .padding(.horizontal, 12)
-        .padding(.top, 6)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 6)
+        .background(.ultraThinMaterial.opacity(0.65), in: Capsule())
+        .overlay {
+            Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.6)
+        }
+        .padding(.horizontal, 10)
+        .padding(.top, 4)
     }
 
     private var bottomPanel: some View {
-        VStack(spacing: 12) {
-            if let item = current {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Size: \(formatBytes(item.size))")
-                        .font(.headline)
+        VStack(spacing: 6) {
+            if showDetails, let item = current {
+                VStack(alignment: .leading, spacing: 2) {
                     if item.total > item.local {
-                        Text("On this iPhone: \(formatBytes(item.local)) · iCloud only: \(formatBytes(item.total - item.local))")
-                            .font(.caption)
+                        Text("iPhone: \(formatBytes(item.local)) · iCloud: \(formatBytes(item.total - item.local))")
+                            .font(.caption2)
                     }
                     ForEach(parts) { p in
-                        Text("\(p.label): \(formatBytes(p.bytes))\(p.local ? "" : " (iCloud only)")")
-                            .font(.caption)
-                    }
-                    if item.isLive {
-                        Text("Why so big? A Live Photo = the still photo + a ~3 s video with sound.")
-                            .font(.caption2).foregroundStyle(.white.opacity(0.75))
-                            .padding(.top, 2)
+                        Text("\(p.label): \(formatBytes(p.bytes))\(p.local ? "" : " (iCloud)")")
+                            .font(.caption2)
                     }
                 }
-                .foregroundStyle(.white)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .foregroundStyle(.white.opacity(0.92))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(.ultraThinMaterial.opacity(0.65), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.6)
+                }
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
-            ZStack {
-                HStack {
-                    actionButton("Hide", "eye.slash", .clear) { hideCurrent() }
-                    Spacer()
-                    actionButton("Delete", "trash", .red) { deleteCurrent() }
-                }
+
+            HStack(spacing: 8) {
+                actionButton("Hide", "eye.slash", .clear) { hideCurrent() }
+
+                Spacer(minLength: 4)
+
                 if let item = current, item.isScreenshot {
-                    actionButton("Compress", "arrow.down.right.and.arrow.up.left", .blue) {
+                    actionButton("Editor", "arrow.down.right.and.arrow.up.left", .blue) {
                         editRequest = EditRequest(items: [item], kind: .compress)
                     }
                 } else if let item = current, item.isLive {
-                    actionButton("Live Editor", "livephoto", .blue) {
+                    actionButton("Editor", "livephoto", .blue) {
                         editRequest = EditRequest(items: [item], kind: nil)
                     }
                 } else if let item = current, !item.isVideo {
-                    actionButton("Shrink", "arrow.down.right.and.arrow.up.left", .blue) {
+                    actionButton("Editor", "arrow.down.right.and.arrow.up.left", .blue) {
                         editRequest = EditRequest(items: [item], kind: .shrinkPhoto)
                     }
                 }
+
+                Spacer(minLength: 4)
+
+                actionButton("Delete", "trash", .red) { deleteCurrent() }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(.ultraThinMaterial.opacity(0.65), in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.6)
             }
         }
-        .padding(16)
-        .liquidGlass(cornerRadius: 26)
         .padding(.horizontal, 12)
-        .padding(.bottom, 6)
+        .padding(.bottom, 4)
     }
 
     private func actionButton(_ title: String, _ icon: String, _ tint: Color, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(title, systemImage: icon)
-                .font(.subheadline.weight(.semibold))
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(.white)
-                .padding(.horizontal, 15).padding(.vertical, 10)
-                .liquidGlass(cornerRadius: 20, tint: tint)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background {
+                    Capsule()
+                        .fill(tint == .clear ? Color.white.opacity(0.10) : tint.opacity(0.45))
+                }
+                .overlay {
+                    Capsule().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.6)
+                }
         }
         .buttonStyle(.plain)
     }
