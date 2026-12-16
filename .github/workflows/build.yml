@@ -1,45 +1,59 @@
-name: Build IPA
+name: Build iOS app
 
 on:
-  workflow_dispatch:
   push:
     branches: [main]
+  pull_request:
+  workflow_dispatch:
 
 jobs:
   build:
-    runs-on: macos-latest
-    timeout-minutes: 25
+    runs-on: macos-26          # Liquid Glass APIs need Xcode 26
     steps:
       - uses: actions/checkout@v4
 
-      - name: Ensure XcodeGen is installed
+      - name: Select newest Xcode 26
         run: |
-          if ! command -v xcodegen >/dev/null 2>&1; then
-            brew install xcodegen
-          fi
+          XC=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)
+          echo "Using $XC"
+          sudo xcode-select -s "$XC"
+          xcodebuild -version
 
-      - name: Generate Xcode project
-        run: xcodegen generate
-
-      - name: Build (unsigned)
+      - name: Install XcodeGen and generate project
         run: |
-          xcodebuild -project PhotoCleaner.xcodeproj \
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Build for iOS Simulator (compile check)
+        run: |
+          xcodebuild \
+            -project PhotoCleaner.xcodeproj \
             -scheme PhotoCleaner \
-            -configuration Release \
-            -sdk iphoneos \
-            -derivedDataPath build \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -configuration Debug \
             CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
             build
 
-      - name: Package IPA
+      - name: Build unsigned device app
+        run: |
+          xcodebuild \
+            -project PhotoCleaner.xcodeproj \
+            -scheme PhotoCleaner \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -configuration Release \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned IPA
         run: |
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/PhotoCleaner.app Payload/
-          zip -r PhotoCleaner.ipa Payload
+          zip -qr PhotoCleaner-unsigned.ipa Payload
 
       - uses: actions/upload-artifact@v4
         with:
-          name: PhotoCleaner-ipa
-          path: PhotoCleaner.ipa
+          name: PhotoCleaner-unsigned-ipa
+          path: PhotoCleaner-unsigned.ipa
