@@ -563,6 +563,7 @@ final class LibraryModel: ObservableObject {
     @Published var analysisTotal = 0
     @Published var analysisVersion = 0
     @Published var dupGroups: [[MediaItem]] = []
+    @Published var hiddenIDs: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "hiddenMediaIDs") ?? [])
 
     private(set) var recs: [String: Rec] = [:]
     private(set) var hasLoadedOnce = false
@@ -572,8 +573,24 @@ final class LibraryModel: ObservableObject {
 
     // MARK: Loading
 
+    func hide(_ id: String) {
+        hiddenIDs.insert(id)
+        UserDefaults.standard.set(Array(hiddenIDs), forKey: "hiddenMediaIDs")
+        version += 1
+    }
+
+    func unhideAll() {
+        hiddenIDs.removeAll()
+        UserDefaults.standard.removeObject(forKey: "hiddenMediaIDs")
+        version += 1
+    }
+
     func refresh(_ policy: Policy) async {
         guard !isLoading else { return }
+        if !hiddenIDs.isEmpty {
+            hiddenIDs.removeAll()
+            UserDefaults.standard.removeObject(forKey: "hiddenMediaIDs")
+        }
         let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
         guard status == .authorized || status == .limited else {
             denied = true
@@ -1338,6 +1355,8 @@ struct ContentView: View {
     @AppStorage("blurThreshold") private var blurThreshold = 60.0
     @AppStorage("countICloud") private var countICloud = true
     @AppStorage("allowDownloads") private var allowDownloads = false
+    @AppStorage("hasSeenIntroGuide") private var hasSeenIntroGuide = false
+    @State private var showIntroGuide = false
 
     @State private var pageID: MediaFilter? = .all
     @State private var sortKey: SortKey = .size
@@ -1380,6 +1399,7 @@ struct ContentView: View {
     }
 
     private func include(_ it: MediaItem, _ f: MediaFilter) -> Bool {
+        if model.hiddenIDs.contains(it.id) { return false }
         switch f {
         case .all: return true
         case .photos: return it.isNormalPhoto
@@ -1396,7 +1416,9 @@ struct ContentView: View {
 
     private func buildSections(_ f: MediaFilter) -> [SectionData] {
         if f == .duplicates {
-            return model.dupGroups.enumerated().map { i, g in
+            return model.dupGroups.enumerated().compactMap { i, rawGroup in
+                let g = rawGroup.filter { !model.hiddenIDs.contains($0.id) }
+                guard g.count > 1 else { return nil }
                 let extra = g.dropFirst().reduce(Int64(0)) { $0 + $1.size }
                 return SectionData(
                     id: "dup-\(i)",
@@ -1473,7 +1495,12 @@ struct ContentView: View {
             .toolbar { toolbarContent }
             .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
             .safeAreaInset(edge: .bottom) { if selecting { selectionBar } }
-            .task { await model.refresh(.launch(autoRefresh: refreshOnLaunch)) }
+            .task {
+                if !hasSeenIntroGuide {
+                    showIntroGuide = true
+                }
+                await model.refresh(.launch(autoRefresh: refreshOnLaunch))
+            }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active && model.hasLoadedOnce {
                     Task { await model.refresh(.launch(autoRefresh: refreshOnLaunch)) }
@@ -1507,6 +1534,18 @@ struct ContentView: View {
         .toastLayer(toaster)
         .modifier(EditActions(model: model, toaster: toaster, request: $editRequest,
                               onFinished: { _ in selection.removeAll(); selecting = false }))
+        .overlay {
+            if showIntroGuide {
+                OnboardingGuideModal {
+                    withAnimation(.spring(duration: 0.28)) {
+                        hasSeenIntroGuide = true
+                        showIntroGuide = false
+                    }
+                }
+                .transition(.opacity.combined(with: .scale(scale: 0.96)))
+            }
+        }
+        .animation(.spring(duration: 0.3), value: showIntroGuide)
     }
 
     // MARK: Chips + pager
@@ -2389,17 +2428,38 @@ struct PreviewView: View {
     }
 
     private var topBar: some View {
-        HStack {
-            Text("\(min(index + 1, list.count)) / \(list.count)")
-                .font(.footnote.weight(.semibold))
-            Spacer()
-            if let d = current?.date, d != .distantPast {
-                Text(d.formatted(date: .abbreviated, time: .shortened))
-                    .font(.footnote)
+        ZStack {
+            HStack {
+                Text("\(min(index + 1, list.count)) / \(list.count)")
+                    .font(.footnote.weight(.semibold))
+                Spacer()
+                HStack(spacing: 8) {
+                    if let d = current?.date, d != .distantPast {
+                        Text(d.formatted(date: .abbreviated, time: .shortened))
+                            .font(.caption)
+                    }
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white.opacity(0.9))
+                            .frame(width: 24, height: 24)
+                            .background(Color.white.opacity(0.16), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if let item = current {
+                Text("Total: \(formatBytes(item.size))")
+                    .font(.footnote.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 3)
+                    .background(Color.white.opacity(0.14), in: Capsule())
             }
         }
         .foregroundStyle(.white)
-        .padding(.horizontal, 16).padding(.vertical, 10)
+        .padding(.horizontal, 14).padding(.vertical, 9)
         .liquidGlass(cornerRadius: 20)
         .padding(.horizontal, 12)
         .padding(.top, 6)
@@ -2430,7 +2490,7 @@ struct PreviewView: View {
             }
             ZStack {
                 HStack {
-                    actionButton("Close", "xmark", .clear) { dismiss() }
+                    actionButton("Hide", "eye.slash", .clear) { hideCurrent() }
                     Spacer()
                     actionButton("Delete", "trash", .red) { deleteCurrent() }
                 }
@@ -2464,6 +2524,16 @@ struct PreviewView: View {
                 .liquidGlass(cornerRadius: 20, tint: tint)
         }
         .buttonStyle(.plain)
+    }
+
+    private func hideCurrent() {
+        guard let item = current else { return }
+        model.hide(item.id)
+        toaster.show("Hidden until refresh · kept in library")
+        if let i = list.firstIndex(where: { $0.id == item.id }) {
+            list.remove(at: i)
+            if list.isEmpty { dismiss() } else { index = min(i, list.count - 1) }
+        }
     }
 
     private func deleteCurrent() {
@@ -2705,6 +2775,111 @@ struct LivePhotoPlayer: UIViewRepresentable {
     }
 }
 
+// MARK: - First-Launch Liquid Glass Quick Guide
+
+struct OnboardingGuideModal: View {
+    let onConfirm: () -> Void
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.45)
+                .ignoresSafeArea()
+
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(spacing: 12) {
+                    Image(systemName: "sparkles.rectangle.stack.fill")
+                        .font(.title2)
+                        .foregroundStyle(.white)
+                        .frame(width: 46, height: 46)
+                        .background(
+                            LinearGradient(
+                                colors: [Color.cyan, Color.blue],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        )
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Welcome to Photo Cleaner")
+                            .font(.title3.weight(.bold))
+                        Text("Quick tips to free up storage fast")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 14) {
+                    guideRow(
+                        icon: "livephoto",
+                        tint: .orange,
+                        title: "Why Live Photos Are So Big",
+                        detail: "Every Live Photo stores a full still image plus a ~3-second video with audio. Use Live Editor to turn them into regular HEIC photos and free up to 70% space."
+                    )
+
+                    guideRow(
+                        icon: "arrow.down.right.and.arrow.up.left",
+                        tint: .blue,
+                        title: "How to Shrink Normal Photos",
+                        detail: "Large 12MP–48MP photos or PNG screenshots take extra space. Tap Shrink (or Compress) to re-encode them into space-saving HEIC copies while keeping date & location."
+                    )
+
+                    guideRow(
+                        icon: "eye.slash.fill",
+                        tint: .purple,
+                        title: "Hide Button in Full-Screen View",
+                        detail: "Want to keep a large photo? Tap Hide at the bottom-left when viewing it—it stays in your iPhone library and stays hidden here until you refresh."
+                    )
+                }
+
+                Button(action: onConfirm) {
+                    Label("Got It · Don't Show Again", systemImage: "checkmark.circle.fill")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 14)
+                        .background(
+                            LinearGradient(
+                                colors: [Color.accentColor, Color.blue],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        )
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.45), lineWidth: 0.8)
+                        }
+                        .shadow(color: Color.accentColor.opacity(0.35), radius: 10, y: 4)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(22)
+            .liquidGlass(cornerRadius: 28)
+            .padding(.horizontal, 18)
+        }
+    }
+
+    private func guideRow(icon: String, tint: Color, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: icon)
+                .font(.headline)
+                .foregroundStyle(tint)
+                .frame(width: 34, height: 34)
+                .background(tint.opacity(0.15), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
 // MARK: - Settings
 
 struct SettingsView: View {
@@ -2753,6 +2928,16 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    if !model.hiddenIDs.isEmpty {
+                        Button("Unhide \(model.hiddenIDs.count) hidden item\(model.hiddenIDs.count == 1 ? "" : "s")") {
+                            model.unhideAll()
+                            dismiss()
+                        }
+                    }
+                    Button("Show Quick Guide") {
+                        UserDefaults.standard.set(false, forKey: "hasSeenIntroGuide")
+                        dismiss()
+                    }
                     Text("Sizes include Live Photo video and edited versions. With \"Count iCloud items\" off, parts stored only in iCloud count as 0.")
                         .font(.footnote)
                     Text("Everything runs on this iPhone. The network is only used if you turn on iCloud downloads for previews.")
