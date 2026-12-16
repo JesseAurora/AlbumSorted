@@ -1470,6 +1470,7 @@ struct ContentView: View {
             .navigationTitle("Photo Cleaner")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(hideTopChrome ? .hidden : .visible, for: .navigationBar)
+            .toolbar { toolbarContent }
             .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
             .safeAreaInset(edge: .bottom) { if selecting { selectionBar } }
             .task { await model.refresh(.launch(autoRefresh: refreshOnLaunch)) }
@@ -2011,6 +2012,20 @@ struct GridPage: View {
                                         }
                                     }
                                 }
+                                .coordinateSpace(name: "grid")
+                                .onPreferenceChange(FramePref.self) { store.frames = $0 }
+                                .highPriorityGesture(
+                                    DragGesture(minimumDistance: 10, coordinateSpace: .named("grid"))
+                                        .onChanged { drag in
+                                            dragSelecting = true
+                                            applyDrag(at: drag.location)
+                                        }
+                                        .onEnded { _ in
+                                            dragSelecting = false
+                                            dragAdds = nil
+                                        },
+                                    including: selecting ? .all : .none
+                                )
                             }
                         }
                         .background(
@@ -2037,6 +2052,7 @@ struct GridPage: View {
                         let maxScroll = max(contentHeight - viewportHeight, 1)
                         scrollFraction = min(max(-minY / maxScroll, 0), 1)
                     }
+                    .scrollDisabled(selecting && dragSelecting)
                     
                     .refreshable { await onRefresh() }
 
@@ -2072,6 +2088,16 @@ struct GridPage: View {
 
     private func cell(_ item: MediaItem) -> some View {
         Cell(item: item, selecting: selecting, selected: selection.contains(item.id))
+            .background {
+                if selecting {
+                    GeometryReader { proxy in
+                        Color.clear.preference(
+                            key: FramePref.self,
+                            value: [item.id: proxy.frame(in: .named("grid"))]
+                        )
+                    }
+                }
+            }
             .onTapGesture {
                 if selecting {
                     if selection.contains(item.id) { selection.remove(item.id) } else { selection.insert(item.id) }
