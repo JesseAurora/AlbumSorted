@@ -671,11 +671,22 @@ final class LibraryModel: ObservableObject {
     @Published var hiddenIDs: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "hiddenMediaIDs") ?? [])
     var lastScrollIDs: [String: String] = (UserDefaults.standard.dictionary(forKey: "lastScrollIDs") as? [String: String]) ?? [:]
 
-    func saveScrollPosition(filter: MediaFilter, itemID: String?) {
+    var lastScrollFractions: [String: Double] = [:]
+
+    func updateScrollFraction(filter: MediaFilter, fraction: Double) {
+        lastScrollFractions[filter.rawValue] = min(max(fraction, 0), 1)
+    }
+
+    func saveScrollPosition(filter: MediaFilter, itemID: String?, fraction: Double? = nil) {
         if let itemID {
             lastScrollIDs[filter.rawValue] = itemID
         } else {
             lastScrollIDs.removeValue(forKey: filter.rawValue)
+        }
+        if let fraction {
+            lastScrollFractions[filter.rawValue] = min(max(fraction, 0), 1)
+        } else if itemID == nil {
+            lastScrollFractions[filter.rawValue] = 0
         }
         UserDefaults.standard.set(lastScrollIDs, forKey: "lastScrollIDs")
     }
@@ -1895,32 +1906,6 @@ struct ContentView: View {
                 }
                 .buttonStyle(.plain)
 
-                Button {
-                    let pageItems = sections(for: current).flatMap(\.items)
-                    guard !pageItems.isEmpty else { return }
-                    let startIdx: Int
-                    if let savedID = model.lastScrollIDs[current.rawValue],
-                       let idx = pageItems.firstIndex(where: { $0.id == savedID }) {
-                        startIdx = idx
-                    } else {
-                        startIdx = 0
-                    }
-                    let slice = pageItems[startIdx..<min(startIdx + 15, pageItems.count)]
-                    let pageIDs = Set(slice.map(\.id))
-                    if pageIDs.isSubset(of: selection) {
-                        selection.subtract(pageIDs)
-                    } else {
-                        selection.formUnion(pageIDs)
-                    }
-                } label: {
-                    Text("Page 15")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .background(Color.primary.opacity(0.06), in: Capsule())
-                }
-                .buttonStyle(.plain)
-
                 Spacer()
 
                 Button(role: .destructive) {
@@ -1943,8 +1928,50 @@ struct ContentView: View {
                 .disabled(selection.isEmpty)
             }
 
-            // Center action: Live Editor or Compress right in the middle
-            HStack(spacing: 8) {
+            // Center actions: Page 15 (advances to next 15 unselected items) + Live Editor / Compress
+            HStack(spacing: 6) {
+                Button {
+                    let pageItems = sections(for: current).flatMap(\.items)
+                    guard !pageItems.isEmpty else {
+                        toaster.show("No items on this page")
+                        return
+                    }
+                    let startIdx: Int
+                    if let frac = model.lastScrollFractions[current.rawValue], frac > 0.01 {
+                        startIdx = min(max(Int(frac * Double(pageItems.count - 1)), 0), max(pageItems.count - 1, 0))
+                    } else if let savedID = model.lastScrollIDs[current.rawValue],
+                              let idx = pageItems.firstIndex(where: { $0.id == savedID }) {
+                        startIdx = idx
+                    } else {
+                        startIdx = 0
+                    }
+                    var picked: [String] = []
+                    picked.reserveCapacity(15)
+                    for i in startIdx..<pageItems.count {
+                        let id = pageItems[i].id
+                        if !selection.contains(id) {
+                            picked.append(id)
+                            if picked.count == 15 { break }
+                        }
+                    }
+                    if picked.isEmpty {
+                        toaster.show("All remaining items selected")
+                    } else {
+                        selection.formUnion(picked)
+                        toaster.show("Selected +\(picked.count) (total \(selection.count))")
+                    }
+                } label: {
+                    Text("Page 15")
+                        .font(.caption.weight(.bold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color.primary.opacity(0.08), in: Capsule())
+                        .overlay {
+                            Capsule().strokeBorder(Color.white.opacity(0.32), lineWidth: 0.7)
+                        }
+                }
+                .buttonStyle(.plain)
+
                 if k.lives > 0 {
                     Button { startLive() } label: {
                         Label("Live Editor", systemImage: "livephoto")
@@ -2365,7 +2392,7 @@ struct GridPage: View {
                                             if !dragSelecting {
                                                 let dx = abs(drag.translation.width)
                                                 let dy = abs(drag.translation.height)
-                                                guard dx > dy * 1.45 && dx > 16 else { return }
+                                                guard dx > dy * 1.8 && dx > 20 else { return }
                                                 dragSelecting = true
                                                 applyDrag(at: drag.startLocation)
                                             }
@@ -2408,9 +2435,10 @@ struct GridPage: View {
                         }
                         let maxScroll = max(tracker.contentHeight - tracker.viewportHeight, 1)
                         let nextFraction = min(max(-minY / maxScroll, 0), 1)
-                        if abs(nextFraction - tracker.lastReportedFraction) >= 0.015 {
+                        if abs(nextFraction - tracker.lastReportedFraction) >= 0.02 {
                             tracker.lastReportedFraction = nextFraction
                             scrollFraction = nextFraction
+                            model.updateScrollFraction(filter: filter, fraction: Double(nextFraction))
                             scheduleSaveScroll(fraction: nextFraction)
                         }
                     }
@@ -2423,7 +2451,7 @@ struct GridPage: View {
                             HStack {
                                 Button {
                                     saveScrollTask?.cancel()
-                                    model.saveScrollPosition(filter: filter, itemID: nil)
+                                    model.saveScrollPosition(filter: filter, itemID: nil, fraction: 0)
                                     tracker.lastReportedFraction = 0
                                     scrollFraction = 0
                                     withAnimation(.spring(duration: 0.35)) {
@@ -2531,10 +2559,10 @@ struct GridPage: View {
             let all = flat
             guard !all.isEmpty else { return }
             if fraction <= 0.01 {
-                model.saveScrollPosition(filter: filter, itemID: nil)
+                model.saveScrollPosition(filter: filter, itemID: nil, fraction: 0)
             } else {
                 let idx = min(max(Int(fraction * CGFloat(all.count - 1)), 0), all.count - 1)
-                model.saveScrollPosition(filter: filter, itemID: all[idx].id)
+                model.saveScrollPosition(filter: filter, itemID: all[idx].id, fraction: Double(fraction))
             }
         }
     }
