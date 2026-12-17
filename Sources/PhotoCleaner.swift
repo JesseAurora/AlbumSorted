@@ -1542,6 +1542,8 @@ struct ContentView: View {
     @State private var selecting = false
     @State private var selection = Set<String>()
     @State private var dragSelecting = false
+    @State private var cachedSelectedBytes: Int64 = 0
+    @State private var cachedSelectedKinds: (shots: Int, lives: Int, photos: Int, videos: Int) = (0, 0, 0, 0)
     @State private var preview: PreviewRequest?
     @State private var showSettings = false
     @State private var editRequest: EditRequest?
@@ -1613,14 +1615,28 @@ struct ContentView: View {
         return [SectionData(id: "main", title: nil, items: sorted)]
     }
 
-    private var selectedBytes: Int64 {
+    private var selectedBytes: Int64 { cachedSelectedBytes }
+
+    private func recomputeSelectionStats() {
         if cache.byIDVersion != model.version {
             cache.byID = Dictionary(model.items.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
             cache.byIDVersion = model.version
         }
-        return selection.reduce(Int64(0)) { acc, id in
-            acc + (cache.byID[id]?.size ?? model.recs[id]?.size ?? 0)
+        var bytes: Int64 = 0
+        var shots = 0, lives = 0, photos = 0, videos = 0
+        for id in selection {
+            if let it = cache.byID[id] {
+                bytes += it.size
+                if it.isScreenshot { shots += 1 }
+                if it.isLive { lives += 1 }
+                if it.isVideo { videos += 1 }
+                if !it.isVideo && !it.isScreenshot { photos += 1 }
+            } else {
+                bytes += model.recs[id]?.size ?? 0
+            }
         }
+        cachedSelectedBytes = bytes
+        cachedSelectedKinds = (shots, lives, photos, videos)
     }
 
     // MARK: Body
@@ -1693,7 +1709,8 @@ struct ContentView: View {
                     }
                 }
             }
-            .onChange(of: countICloud) { _, _ in model.refreshDuplicates() }
+            .onChange(of: countICloud) { _, _ in model.refreshDuplicates(); recomputeSelectionStats() }
+            .onChange(of: selection) { _, _ in recomputeSelectionStats() }
             .fullScreenCover(item: $preview) { req in
                 PreviewView(model: model, toaster: toaster, list: req.list, index: req.index)
             }
@@ -1869,20 +1886,7 @@ struct ContentView: View {
     }
 
     private func kinds() -> (shots: Int, lives: Int, photos: Int, videos: Int) {
-        if cache.byIDVersion != model.version {
-            cache.byID = Dictionary(model.items.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-            cache.byIDVersion = model.version
-        }
-        var shots = 0, lives = 0, photos = 0, videos = 0
-        for id in selection {
-            if let it = cache.byID[id] {
-                if it.isScreenshot { shots += 1 }
-                if it.isLive { lives += 1 }
-                if it.isVideo { videos += 1 }
-                if !it.isVideo && !it.isScreenshot { photos += 1 }
-            }
-        }
-        return (shots, lives, photos, videos)
+        cachedSelectedKinds
     }
 
     /// Liquid Glass bottom selection bar with center-aligned Live Editor / Compress action
@@ -2387,12 +2391,12 @@ struct GridPage: View {
                                 }
                                 .coordinateSpace(name: "grid")
                                 .simultaneousGesture(
-                                    DragGesture(minimumDistance: 14, coordinateSpace: .named("grid"))
+                                    DragGesture(minimumDistance: 24, coordinateSpace: .named("grid"))
                                         .onChanged { drag in
                                             if !dragSelecting {
                                                 let dx = abs(drag.translation.width)
                                                 let dy = abs(drag.translation.height)
-                                                guard dx > dy * 1.8 && dx > 20 else { return }
+                                                guard dx > dy * 2.2 && dx > 28 else { return }
                                                 dragSelecting = true
                                                 applyDrag(at: drag.startLocation)
                                             }
@@ -2419,10 +2423,10 @@ struct GridPage: View {
                     .coordinateSpace(name: "scroll")
                     .onPreferenceChange(ScrollOffsetPref.self) { minY in
                         let delta = minY - tracker.prevOffsetY
-                        if abs(delta) > 12 {
-                            if minY < -24 && delta < 0 {
+                        if abs(delta) > 22 {
+                            if minY < -40 && delta < 0 {
                                 onScrollDirection(true)
-                            } else if delta > 6 || minY >= -10 {
+                            } else if delta > 14 || minY >= -12 {
                                 onScrollDirection(false)
                             }
                             tracker.prevOffsetY = minY
