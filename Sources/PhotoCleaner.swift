@@ -1889,183 +1889,205 @@ struct ContentView: View {
         cachedSelectedKinds
     }
 
-    /// Liquid Glass bottom selection bar with center-aligned Live Editor / Compress action
+    /// Liquid Glass bottom selection bar:
+    /// - Bottom middle: `Page 15` when no editable action applies, or contextual Editor / Compress / Shrink button covering `Page 15` when items are selected
+    /// - Top-right corner: live badge showing how many items are selected
     private var selectionBar: some View {
         let k = kinds()
-        return ZStack {
-            HStack(spacing: 6) {
-                Button {
-                    let allIDs = Set(sections(for: current).flatMap(\.items).map(\.id))
-                    if selection.count == allIDs.count && !allIDs.isEmpty {
-                        selection.removeAll()
-                    } else {
-                        selection = allIDs
-                    }
-                } label: {
-                    Text(selection.isEmpty ? "All" : "All")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .background(Color.primary.opacity(0.06), in: Capsule())
-                }
-                .buttonStyle(.plain)
-
-                Spacer()
-
-                Button(role: .destructive) {
-                    deleteSelected()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "trash.fill")
-                        Text(selection.isEmpty ? "Delete" : "\(selection.count) · \(formatBytes(selectedBytes))")
-                    }
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(selection.isEmpty ? AnyShapeStyle(.secondary) : AnyShapeStyle(.white))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(
-                        selection.isEmpty ? Color.primary.opacity(0.06) : Color.red.opacity(0.88),
-                        in: Capsule()
-                    )
-                }
-                .buttonStyle(.plain)
-                .disabled(selection.isEmpty)
-            }
-
-            // Center actions: Page 15 (advances to next 15 unselected items) + Live Editor / Compress
-            HStack(spacing: 6) {
-                Button {
-                    let pageItems = sections(for: current).flatMap(\.items)
-                    guard !pageItems.isEmpty else {
-                        toaster.show("No items on this page")
-                        return
-                    }
-                    let startIdx: Int
-                    if let frac = model.lastScrollFractions[current.rawValue], frac > 0.01 {
-                        startIdx = min(max(Int(frac * Double(pageItems.count - 1)), 0), max(pageItems.count - 1, 0))
-                    } else if let savedID = model.lastScrollIDs[current.rawValue],
-                              let idx = pageItems.firstIndex(where: { $0.id == savedID }) {
-                        startIdx = idx
-                    } else {
-                        startIdx = 0
-                    }
-                    var picked: [String] = []
-                    picked.reserveCapacity(15)
-                    for i in startIdx..<pageItems.count {
-                        let id = pageItems[i].id
-                        if !selection.contains(id) {
-                            picked.append(id)
-                            if picked.count == 15 { break }
+        let hasEditorAction = k.lives > 0 || k.shots > 0 || k.photos > 0 || k.videos > 0
+        return ZStack(alignment: .topTrailing) {
+            ZStack {
+                HStack(spacing: 6) {
+                    Button {
+                        let allIDs = Set(sections(for: current).flatMap(\.items).map(\.id))
+                        if selection.count == allIDs.count && !allIDs.isEmpty {
+                            selection.removeAll()
+                        } else {
+                            selection = allIDs
                         }
+                    } label: {
+                        Text("All")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(Color.primary.opacity(0.06), in: Capsule())
                     }
-                    if picked.isEmpty {
-                        toaster.show("All remaining items selected")
-                    } else {
-                        selection.formUnion(picked)
-                        toaster.show("Selected +\(picked.count) (total \(selection.count))")
-                    }
-                } label: {
-                    Text("Page 15")
-                        .font(.caption.weight(.bold))
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    Button(role: .destructive) {
+                        deleteSelected()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "trash.fill")
+                            Text(selection.isEmpty ? "Delete" : formatBytes(selectedBytes))
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(selection.isEmpty ? AnyShapeStyle(.secondary) : AnyShapeStyle(.white))
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
-                        .background(Color.primary.opacity(0.08), in: Capsule())
-                        .overlay {
-                            Capsule().strokeBorder(Color.white.opacity(0.32), lineWidth: 0.7)
-                        }
+                        .background(
+                            selection.isEmpty ? Color.primary.opacity(0.06) : Color.red.opacity(0.88),
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(selection.isEmpty)
                 }
-                .buttonStyle(.plain)
 
-                if k.lives > 0 {
-                    Button { startLive() } label: {
-                        Label("Live Editor", systemImage: "livephoto")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 15)
-                            .padding(.vertical, 9)
-                            .background(
-                                LinearGradient(
-                                    colors: [Color.accentColor, Color.blue],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                ),
-                                in: Capsule()
-                            )
-                            .overlay {
-                                Capsule().strokeBorder(Color.white.opacity(0.45), lineWidth: 0.8)
+                // Bottom-middle slot: `Page 15` sits dead-center; when editable items are selected, the Editor button covers it in the center
+                ZStack {
+                    Button {
+                        let pageItems = sections(for: current).flatMap(\.items)
+                        guard !pageItems.isEmpty else {
+                            toaster.show("No items on this page")
+                            return
+                        }
+                        let startIdx: Int
+                        if let frac = model.lastScrollFractions[current.rawValue], frac > 0.01 {
+                            startIdx = min(max(Int(frac * Double(pageItems.count - 1)), 0), max(pageItems.count - 1, 0))
+                        } else if let savedID = model.lastScrollIDs[current.rawValue],
+                                  let idx = pageItems.firstIndex(where: { $0.id == savedID }) {
+                            startIdx = idx
+                        } else {
+                            startIdx = 0
+                        }
+                        var picked: [String] = []
+                        picked.reserveCapacity(15)
+                        for i in startIdx..<pageItems.count {
+                            let id = pageItems[i].id
+                            if !selection.contains(id) {
+                                picked.append(id)
+                                if picked.count == 15 { break }
                             }
-                            .shadow(color: Color.accentColor.opacity(0.35), radius: 8, y: 3)
+                        }
+                        if picked.isEmpty {
+                            toaster.show("All remaining items selected")
+                        } else {
+                            selection.formUnion(picked)
+                            toaster.show("Selected +\(picked.count) (total \(selection.count))")
+                        }
+                    } label: {
+                        Text("Page 15")
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(Color.primary.opacity(0.08), in: Capsule())
+                            .overlay {
+                                Capsule().strokeBorder(Color.white.opacity(0.32), lineWidth: 0.7)
+                            }
                     }
                     .buttonStyle(.plain)
-                } else if k.shots > 0 {
-                    Button { startCompress() } label: {
-                        Label("Compress", systemImage: "arrow.down.right.and.arrow.up.left")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 15)
-                            .padding(.vertical, 9)
-                            .background(
-                                LinearGradient(
-                                    colors: [Color.accentColor, Color.blue],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                ),
-                                in: Capsule()
-                            )
-                            .overlay {
-                                Capsule().strokeBorder(Color.white.opacity(0.45), lineWidth: 0.8)
-                            }
-                            .shadow(color: Color.accentColor.opacity(0.35), radius: 8, y: 3)
+                    .opacity(hasEditorAction ? 0 : 1)
+                    .allowsHitTesting(!hasEditorAction)
+
+                    if k.lives > 0 {
+                        Button { startLive() } label: {
+                            Label("Live Editor", systemImage: "livephoto")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 9)
+                                .background(
+                                    LinearGradient(
+                                        colors: [Color.accentColor, Color.blue],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    ),
+                                    in: Capsule()
+                                )
+                                .overlay {
+                                    Capsule().strokeBorder(Color.white.opacity(0.45), lineWidth: 0.8)
+                                }
+                                .shadow(color: Color.accentColor.opacity(0.35), radius: 8, y: 3)
+                        }
+                        .buttonStyle(.plain)
+                    } else if k.shots > 0 {
+                        Button { startCompress() } label: {
+                            Label("Compress", systemImage: "arrow.down.right.and.arrow.up.left")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 9)
+                                .background(
+                                    LinearGradient(
+                                        colors: [Color.accentColor, Color.blue],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    ),
+                                    in: Capsule()
+                                )
+                                .overlay {
+                                    Capsule().strokeBorder(Color.white.opacity(0.45), lineWidth: 0.8)
+                                }
+                                .shadow(color: Color.accentColor.opacity(0.35), radius: 8, y: 3)
+                        }
+                        .buttonStyle(.plain)
+                    } else if k.photos > 0 {
+                        Button { startShrinkPhotos() } label: {
+                            Label("Shrink", systemImage: "arrow.down.right.and.arrow.up.left")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 9)
+                                .background(
+                                    LinearGradient(
+                                        colors: [Color.accentColor, Color.blue],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    ),
+                                    in: Capsule()
+                                )
+                                .overlay {
+                                    Capsule().strokeBorder(Color.white.opacity(0.45), lineWidth: 0.8)
+                                }
+                                .shadow(color: Color.accentColor.opacity(0.35), radius: 8, y: 3)
+                        }
+                        .buttonStyle(.plain)
+                    } else if k.videos > 0 {
+                        Button { startCompressVideo() } label: {
+                            Label("Compress", systemImage: "film.stack")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 9)
+                                .background(
+                                    LinearGradient(
+                                        colors: [Color.accentColor, Color.blue],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    ),
+                                    in: Capsule()
+                                )
+                                .overlay {
+                                    Capsule().strokeBorder(Color.white.opacity(0.45), lineWidth: 0.8)
+                                }
+                                .shadow(color: Color.accentColor.opacity(0.35), radius: 8, y: 3)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
-                } else if k.photos > 0 {
-                    Button { startShrinkPhotos() } label: {
-                        Label("Shrink", systemImage: "arrow.down.right.and.arrow.up.left")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 15)
-                            .padding(.vertical, 9)
-                            .background(
-                                LinearGradient(
-                                    colors: [Color.accentColor, Color.blue],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                ),
-                                in: Capsule()
-                            )
-                            .overlay {
-                                Capsule().strokeBorder(Color.white.opacity(0.45), lineWidth: 0.8)
-                            }
-                            .shadow(color: Color.accentColor.opacity(0.35), radius: 8, y: 3)
-                    }
-                    .buttonStyle(.plain)
-                } else if k.videos > 0 {
-                    Button { startCompressVideo() } label: {
-                        Label("Compress", systemImage: "film.stack")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 15)
-                            .padding(.vertical, 9)
-                            .background(
-                                LinearGradient(
-                                    colors: [Color.accentColor, Color.blue],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                ),
-                                in: Capsule()
-                            )
-                            .overlay {
-                                Capsule().strokeBorder(Color.white.opacity(0.45), lineWidth: 0.8)
-                            }
-                            .shadow(color: Color.accentColor.opacity(0.35), radius: 8, y: 3)
-                    }
-                    .buttonStyle(.plain)
                 }
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .liquidGlass(cornerRadius: 26)
+
+            // Right-top badge showing how many items are selected
+            if !selection.isEmpty {
+                Text("\(selection.count) selected")
+                    .font(.caption2.weight(.bold))
+                    .monospacedDigit()
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3)
+                    .background(Color.accentColor, in: Capsule())
+                    .overlay {
+                        Capsule().strokeBorder(Color.white.opacity(0.6), lineWidth: 0.7)
+                    }
+                    .offset(x: -4, y: -8)
+            }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .liquidGlass(cornerRadius: 26)
         .padding(.horizontal, 12)
         .padding(.bottom, 4)
     }
