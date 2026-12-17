@@ -352,7 +352,39 @@ enum DuplicateFinder {
 
 // MARK: - Editing tools (compress screenshots, Live Photo -> still / video)
 
-enum EditKind { case compress, shrinkPhoto, liveStill, liveVideo, liveBoth }
+enum EditKind { case compress, shrinkPhoto, compressVideo, liveStill, liveVideo, liveBoth }
+
+enum VideoQualityPreset: String, CaseIterable, Identifiable {
+    case hevc1080 = "1080p HEVC"
+    case hevcHigh = "High HEVC"
+    case medium = "Smaller"
+
+    var id: String { rawValue }
+
+    var avPreset: String {
+        switch self {
+        case .hevc1080: return AVAssetExportPresetHEVC1920x1080
+        case .hevcHigh: return AVAssetExportPresetHEVCHighestQuality
+        case .medium: return AVAssetExportPresetMediumQuality
+        }
+    }
+
+    var fallbackPresets: [String] {
+        switch self {
+        case .hevc1080: return [AVAssetExportPresetHEVC1920x1080, AVAssetExportPresetHEVCHighestQuality, AVAssetExportPresetMediumQuality]
+        case .hevcHigh: return [AVAssetExportPresetHEVCHighestQuality, AVAssetExportPresetHEVC1920x1080, AVAssetExportPresetMediumQuality]
+        case .medium: return [AVAssetExportPresetMediumQuality, AVAssetExportPresetHEVC1920x1080]
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .hevc1080: return "Balanced"
+        case .hevcHigh: return "Max clarity"
+        case .medium: return "Smallest file"
+        }
+    }
+}
 
 struct EditRequest {
     var items: [MediaItem]
@@ -422,16 +454,80 @@ enum MediaEditor {
         }
     }
 
-    static func process(kind: EditKind, asset: PHAsset, keepDate: Bool) async -> EditOutcome? {
+    static func process(kind: EditKind, asset: PHAsset, keepDate: Bool, videoPreset: VideoQualityPreset = .hevc1080) async -> EditOutcome? {
         switch kind {
         case .compress: return await compress(asset, keepDate: keepDate)
         case .shrinkPhoto: return await shrinkPhoto(asset, keepDate: keepDate)
+        case .compressVideo: return await compressVideo(asset, keepDate: keepDate, quality: videoPreset)
         case .liveStill: return await liveStill(asset, keepDate: keepDate)
         case .liveVideo: return await liveVideo(asset, keepDate: keepDate)
         case .liveBoth:
             guard let v = await liveVideo(asset, keepDate: keepDate) else { return nil }
             guard let s = await liveStill(asset, keepDate: keepDate) else { return nil }
             return EditOutcome(newBytes: v.newBytes + s.newBytes, usedFrame: s.usedFrame)
+        }
+    }
+
+    /// Re-encodes a video to HEVC (preferring 1080p HEVC when smaller than original) and saves it to Photos.
+    static func compressVideo(_ asset: PHAsset, keepDate: Bool, quality: VideoQualityPreset = .hevc1080) async -> EditOutcome? {
+        let origBytes: Int64 = {
+            let rs = PHAssetResource.assetResources(for: asset)
+            let vRes = rs.first { $0.type == .video } ?? rs.first { $0.type == .fullSizeVideo }
+            return vRes?.sizeBytes ?? 0
+        }()
+
+        let avAsset: AVAsset? = await withCheckedContinuation { cont in
+            let opts = PHVideoRequestOptions()
+            opts.isNetworkAccessAllowed = SizeMode.allowDownloads
+            opts.deliveryMode = .highQualityFormat
+            PHImageManager.default().requestAVAsset(forVideo: asset, options: opts) { asset, _, _ in
+                cont.resume(returning: asset)
+            }
+        }
+        guard let avAsset else { return nil }
+
+        let presets = quality.fallbackPresets
+        let compatible = await AVAssetExportSession.exportPresets(compatibleWith: avAsset)
+        guard let preset = presets.first(where: { compatible.contains($0) }) else { return nil }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let outURL = dir.appendingPathComponent("compressed.mp4")
+
+        guard let session = AVAssetExportSession(asset: avAsset, presetName: preset) else {
+            try? FileManager.default.removeItem(at: dir)
+            return nil
+        }
+        session.outputURL = outURL
+        session.outputFileType = .mp4
+        session.shouldOptimizeForNetworkUse = true
+
+        await session.export()
+        guard session.status == .completed else {
+            try? FileManager.default.removeItem(at: dir)
+            return nil
+        }
+
+        let newBytes = (try? outURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+        guard newBytes > 0, (origBytes == 0 || newBytes < origBytes) else {
+            try? FileManager.default.removeItem(at: dir)
+            return nil
+        }
+
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                let req = PHAssetCreationRequest.forAsset()
+                let o = PHAssetResourceCreationOptions()
+                o.shouldMoveFile = true
+                req.addResource(with: .video, fileURL: outURL, options: o)
+                if keepDate { req.creationDate = asset.creationDate }
+                req.location = asset.location
+            }
+            try? FileManager.default.removeItem(at: dir)
+            return EditOutcome(newBytes: newBytes)
+        } catch {
+            try? FileManager.default.removeItem(at: dir)
+            return nil
         }
     }
 
@@ -884,11 +980,12 @@ final class LibraryModel: ObservableObject {
 
     /// Runs the edit on each item, optionally deletes the originals afterwards.
     /// Returns a short summary for the toast and the ids that were deleted.
-    func performEdit(kind: EditKind, items: [MediaItem], keepDate: Bool, deleteOriginals: Bool) async -> (String, Set<String>) {
+    func performEdit(kind: EditKind, items: [MediaItem], keepDate: Bool, deleteOriginals: Bool, videoPreset: VideoQualityPreset = .hevc1080) async -> (String, Set<String>) {
         let todo = items.filter {
             switch kind {
             case .compress: return $0.isScreenshot
             case .shrinkPhoto: return !$0.isVideo && !$0.isScreenshot
+            case .compressVideo: return $0.isVideo
             case .liveStill, .liveVideo, .liveBoth: return $0.isLive
             }
         }
@@ -904,7 +1001,7 @@ final class LibraryModel: ObservableObject {
             busyText = "Working… \(i + 1)/\(todo.count)"
             let asset = it.asset
             let r = await Task.detached(priority: .userInitiated) {
-                await MediaEditor.process(kind: kind, asset: asset, keepDate: keepDate)
+                await MediaEditor.process(kind: kind, asset: asset, keepDate: keepDate, videoPreset: videoPreset)
             }.value
             if let r {
                 okIDs.insert(it.id)
@@ -939,6 +1036,10 @@ final class LibraryModel: ObservableObject {
             msg = deleted.isEmpty
                 ? "Saved \(n) smaller copies · delete originals to free ≈\(formatBytes(saved))"
                 : "Shrank \(n) photos · freed ≈\(formatBytes(saved))"
+        case .compressVideo:
+            msg = deleted.isEmpty
+                ? "Saved \(n) compressed videos · delete originals to free ≈\(formatBytes(saved))"
+                : "Compressed \(n) videos · freed ≈\(formatBytes(saved))"
         case .liveStill:
             msg = deleted.isEmpty
                 ? "Saved \(n) normal photos · delete originals to free ≈\(formatBytes(saved))"
@@ -1010,17 +1111,19 @@ struct PreviewRequest: Identifiable {
 struct EditOptionsView: View {
     let kind: EditKind
     let count: Int
-    let onStart: (_ keepDate: Bool, _ deleteOriginals: Bool) -> Void
+    let onStart: (_ keepDate: Bool, _ deleteOriginals: Bool, _ videoPreset: VideoQualityPreset) -> Void
     let onCancel: () -> Void
 
     // Default option on Delete as requested
     @State private var deleteOriginals = true
     @State private var keepDate = true
+    @State private var videoPreset: VideoQualityPreset = .hevc1080
 
     private var title: String {
         switch kind {
         case .compress: return "Compress \(count) Screenshot\(count == 1 ? "" : "s")"
         case .shrinkPhoto: return "Shrink \(count) Photo\(count == 1 ? "" : "s")"
+        case .compressVideo: return "Compress \(count) Video\(count == 1 ? "" : "s")"
         case .liveStill: return "Convert \(count) Live Photo\(count == 1 ? "" : "s")"
         case .liveVideo: return "Extract Video from \(count) Live Photo\(count == 1 ? "" : "s")"
         case .liveBoth: return "Split \(count) Live Photo\(count == 1 ? "" : "s")"
@@ -1031,6 +1134,7 @@ struct EditOptionsView: View {
         switch kind {
         case .compress: return "Re-encodes PNG screenshots to space-saving HEIC."
         case .shrinkPhoto: return "Re-encodes photos to a smaller HEIC copy."
+        case .compressVideo: return "Re-encodes video to space-saving HEVC."
         case .liveStill: return "Saves the crisp still frame as a standard HEIC photo."
         case .liveVideo: return "Saves the embedded ~3s video clip separately."
         case .liveBoth: return "Saves both the normal HEIC photo and video clip."
@@ -1107,6 +1211,47 @@ struct EditOptionsView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
+                if kind == .compressVideo {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Video Quality")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .textCase(.uppercase)
+
+                        HStack(spacing: 8) {
+                            ForEach(VideoQualityPreset.allCases) { preset in
+                                let selected = videoPreset == preset
+                                Button {
+                                    withAnimation(.spring(duration: 0.22)) { videoPreset = preset }
+                                } label: {
+                                    VStack(spacing: 2) {
+                                        Text(preset.rawValue)
+                                            .font(.caption.weight(.semibold))
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.85)
+                                        Text(preset.subtitle)
+                                            .font(.caption2)
+                                            .foregroundStyle(selected ? Color.white.opacity(0.88) : .secondary)
+                                    }
+                                    .foregroundStyle(selected ? Color.white : Color.primary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                    .padding(.horizontal, 4)
+                                    .background(
+                                        selected ? Color.accentColor : Color.primary.opacity(0.05),
+                                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    )
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .strokeBorder(selected ? Color.white.opacity(0.5) : Color.white.opacity(0.22), lineWidth: 0.8)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+
                 Toggle(isOn: $keepDate) {
                     Label("Preserve original date & location", systemImage: "calendar")
                         .font(.subheadline)
@@ -1126,7 +1271,7 @@ struct EditOptionsView: View {
                     .buttonStyle(.plain)
 
                     Button {
-                        onStart(keepDate, deleteOriginals)
+                        onStart(keepDate, deleteOriginals, videoPreset)
                     } label: {
                         Label(
                             deleteOriginals ? "Save & Delete" : "Save Copies",
@@ -1301,7 +1446,7 @@ struct EditActions: ViewModifier {
     @Binding var request: EditRequest?
     let onFinished: (Set<String>) -> Void
 
-    private func run(keepDate: Bool, deleteOriginals: Bool) {
+    private func run(keepDate: Bool, deleteOriginals: Bool, videoPreset: VideoQualityPreset) {
         guard let req = request, let kind = req.kind else { return }
         request = nil
         Task {
@@ -1309,7 +1454,8 @@ struct EditActions: ViewModifier {
                 kind: kind,
                 items: req.items,
                 keepDate: keepDate,
-                deleteOriginals: deleteOriginals
+                deleteOriginals: deleteOriginals,
+                videoPreset: videoPreset
             )
             toaster.show(msg)
             onFinished(deleted)
@@ -1325,7 +1471,7 @@ struct EditActions: ViewModifier {
                             EditOptionsView(
                                 kind: kind,
                                 count: req.items.count,
-                                onStart: { keepDate, del in run(keepDate: keepDate, deleteOriginals: del) },
+                                onStart: { keepDate, del, preset in run(keepDate: keepDate, deleteOriginals: del, videoPreset: preset) },
                                 onCancel: { withAnimation(.spring(duration: 0.25)) { request = nil } }
                             )
                         } else {
@@ -1652,6 +1798,13 @@ struct ContentView: View {
             }
         }
         .tabViewStyle(.page(indexDisplayMode: .never))
+        .onAppear {
+            // Keep scroll state synced on launch
+        }
+        .background {
+            // Disable UIPageViewController horizontal paging while in multi-select mode
+            TabViewPagingToggle(isEnabled: !selecting)
+        }
     }
 
     // MARK: Toolbar / selection bar
@@ -1704,27 +1857,28 @@ struct ContentView: View {
         }
     }
 
-    private func kinds() -> (shots: Int, lives: Int, photos: Int) {
+    private func kinds() -> (shots: Int, lives: Int, photos: Int, videos: Int) {
         if cache.byIDVersion != model.version {
             cache.byID = Dictionary(model.items.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
             cache.byIDVersion = model.version
         }
-        var shots = 0, lives = 0, photos = 0
+        var shots = 0, lives = 0, photos = 0, videos = 0
         for id in selection {
             if let it = cache.byID[id] {
                 if it.isScreenshot { shots += 1 }
                 if it.isLive { lives += 1 }
+                if it.isVideo { videos += 1 }
                 if !it.isVideo && !it.isScreenshot { photos += 1 }
             }
         }
-        return (shots, lives, photos)
+        return (shots, lives, photos, videos)
     }
 
     /// Liquid Glass bottom selection bar with center-aligned Live Editor / Compress action
     private var selectionBar: some View {
         let k = kinds()
         return ZStack {
-            HStack {
+            HStack(spacing: 6) {
                 Button {
                     let allIDs = Set(sections(for: current).flatMap(\.items).map(\.id))
                     if selection.count == allIDs.count && !allIDs.isEmpty {
@@ -1733,9 +1887,35 @@ struct ContentView: View {
                         selection = allIDs
                     }
                 } label: {
-                    Text(selection.isEmpty ? "Select All" : "All")
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 12)
+                    Text(selection.isEmpty ? "All" : "All")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(Color.primary.opacity(0.06), in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    let pageItems = sections(for: current).flatMap(\.items)
+                    guard !pageItems.isEmpty else { return }
+                    let startIdx: Int
+                    if let savedID = model.lastScrollIDs[current.rawValue],
+                       let idx = pageItems.firstIndex(where: { $0.id == savedID }) {
+                        startIdx = idx
+                    } else {
+                        startIdx = 0
+                    }
+                    let slice = pageItems[startIdx..<min(startIdx + 15, pageItems.count)]
+                    let pageIDs = Set(slice.map(\.id))
+                    if pageIDs.isSubset(of: selection) {
+                        selection.subtract(pageIDs)
+                    } else {
+                        selection.formUnion(pageIDs)
+                    }
+                } label: {
+                    Text("Page 15")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
                         .padding(.vertical, 8)
                         .background(Color.primary.opacity(0.06), in: Capsule())
                 }
@@ -1828,6 +2008,27 @@ struct ContentView: View {
                             .shadow(color: Color.accentColor.opacity(0.35), radius: 8, y: 3)
                     }
                     .buttonStyle(.plain)
+                } else if k.videos > 0 {
+                    Button { startCompressVideo() } label: {
+                        Label("Compress", systemImage: "film.stack")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 15)
+                            .padding(.vertical, 9)
+                            .background(
+                                LinearGradient(
+                                    colors: [Color.accentColor, Color.blue],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                in: Capsule()
+                            )
+                            .overlay {
+                                Capsule().strokeBorder(Color.white.opacity(0.45), lineWidth: 0.8)
+                            }
+                            .shadow(color: Color.accentColor.opacity(0.35), radius: 8, y: 3)
+                    }
+                    .buttonStyle(.plain)
                 }
             }
         }
@@ -1853,6 +2054,12 @@ struct ContentView: View {
         let photos = selectedItems().filter { !$0.isVideo && !$0.isScreenshot }
         if photos.isEmpty { toaster.show("Select some photos first") }
         else { editRequest = EditRequest(items: photos, kind: .shrinkPhoto) }
+    }
+
+    private func startCompressVideo() {
+        let vids = selectedItems().filter { $0.isVideo }
+        if vids.isEmpty { toaster.show("Select some videos first") }
+        else { editRequest = EditRequest(items: vids, kind: .compressVideo) }
     }
 
     private func startLive() {
@@ -1971,6 +2178,48 @@ struct FastScroller: View {
             }
         }
         .padding(.vertical, 8)
+    }
+}
+
+// MARK: - Paging toggle helper (disables TabView left/right swipe during multi-select)
+
+private struct TabViewPagingToggle: UIViewRepresentable {
+    let isEnabled: Bool
+
+    func makeUIView(context: Context) -> UIView {
+        let v = UIView(frame: .zero)
+        v.isUserInteractionEnabled = false
+        return v
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        DispatchQueue.main.async {
+            guard let scrollView = findPageScrollView(from: uiView) else { return }
+            scrollView.isScrollEnabled = isEnabled
+        }
+    }
+
+    private func findPageScrollView(from view: UIView) -> UIScrollView? {
+        var current: UIView? = view.superview
+        while let container = current {
+            if let sv = findHorizontalPagingScrollView(in: container) {
+                return sv
+            }
+            current = container.superview
+        }
+        return nil
+    }
+
+    private func findHorizontalPagingScrollView(in root: UIView) -> UIScrollView? {
+        for sub in root.subviews {
+            if let sv = sub as? UIScrollView, sv.isPagingEnabled {
+                return sv
+            }
+            if let found = findHorizontalPagingScrollView(in: sub) {
+                return found
+            }
+        }
+        return nil
     }
 }
 
@@ -2513,19 +2762,26 @@ struct PreviewView: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            if let item = current {
-                media(item)
-                    .id(item.id)
-                    .offset(y: dragY)
-                    .scaleEffect(1 - min(dragY / 1500, 0.15))
+
+            TabView(selection: $index) {
+                ForEach(Array(list.enumerated()), id: \.element.id) { idx, item in
+                    media(item)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .tag(idx)
+                }
             }
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            .offset(y: dragY)
+            .scaleEffect(1 - min(max(dragY, 0) / 1500, 0.15))
         }
-        .contentShape(Rectangle())
-        .simultaneousGesture(dragGesture)
+        .simultaneousGesture(dismissSwipeGesture)
         .overlay(alignment: .top) { topBar }
         .overlay(alignment: .bottom) { bottomPanel }
         .toastLayer(toaster)
-        .onChange(of: current?.id) { _, _ in zoom = 1 }
+        .onChange(of: index) { _, _ in
+            zoom = 1
+            dragY = 0
+        }
         .modifier(EditActions(model: model, toaster: toaster, request: $editRequest, onFinished: { deleted in
             guard !deleted.isEmpty else { return }
             list.removeAll { deleted.contains($0.id) }
@@ -2542,7 +2798,6 @@ struct PreviewView: View {
         if item.isVideo {
             VideoView(asset: item.asset)
         } else {
-            // Photos, screenshots and Live Photos: pinch / double-tap to zoom, drag to pan.
             ZoomView(scale: $zoom) {
                 ZStack {
                     StillView(asset: item.asset, highRes: zoom > 1.5)
@@ -2556,33 +2811,30 @@ struct PreviewView: View {
         }
     }
 
-    // Swipe down = close, swipe sideways = previous / next.
-    private var dragGesture: some Gesture {
-        DragGesture(minimumDistance: 12)
+    // Swipe down to close without interfering with horizontal left/right swiping across photos, videos, and Live Photos.
+    private var dismissSwipeGesture: some Gesture {
+        DragGesture(minimumDistance: 18)
             .onChanged { v in
-                if zoom > 1.01 { return }
-                if abs(v.translation.height) > abs(v.translation.width), v.translation.height > 0 {
-                    dragY = v.translation.height
+                guard zoom <= 1.01 else { return }
+                let dx = abs(v.translation.width)
+                let dy = v.translation.height
+                if dy > 0 && dy > dx * 1.35 {
+                    dragY = dy
                 }
             }
             .onEnded { v in
-                if zoom > 1.01 { return }
-                let dx = v.translation.width
+                guard zoom <= 1.01 else {
+                    dragY = 0
+                    return
+                }
+                let dx = abs(v.translation.width)
                 let dy = v.translation.height
-                if abs(dy) > abs(dx), dy > 140 || v.predictedEndTranslation.height > 450 {
+                if dy > dx * 1.35 && (dy > 140 || v.predictedEndTranslation.height > 450) {
                     dismiss()
-                } else if abs(dx) > abs(dy), abs(dx) > 70 {
-                    step(dx < 0 ? 1 : -1)
-                    withAnimation { dragY = 0 }
                 } else {
-                    withAnimation(.spring) { dragY = 0 }
+                    withAnimation(.spring(duration: 0.25)) { dragY = 0 }
                 }
             }
-    }
-
-    private func step(_ d: Int) {
-        let n = index + d
-        if list.indices.contains(n) { index = n }
     }
 
     private var topBar: some View {
@@ -2683,6 +2935,10 @@ struct PreviewView: View {
                 } else if let item = current, !item.isVideo {
                     actionButton("Editor", "arrow.down.right.and.arrow.up.left", .blue) {
                         editRequest = EditRequest(items: [item], kind: .shrinkPhoto)
+                    }
+                } else if let item = current, item.isVideo {
+                    actionButton("Editor", "film.stack", .blue) {
+                        editRequest = EditRequest(items: [item], kind: .compressVideo)
                     }
                 }
 
