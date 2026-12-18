@@ -1547,6 +1547,9 @@ struct ContentView: View {
     @State private var preview: PreviewRequest?
     @State private var showSettings = false
     @State private var editRequest: EditRequest?
+    @State private var batchCursorByFilter: [MediaFilter: Int] = [:]
+    @State private var showSelectCountPrompt = false
+    @State private var selectCountInput = "99"
     @State private var jobDebounce: Task<Void, Never>?
 
     // Auto-hide top bar on scroll down, reveal on scroll up
@@ -1877,7 +1880,7 @@ struct ContentView: View {
             Button(selecting ? "Done" : "Select") {
                 withAnimation(.spring(duration: 0.25)) {
                     selecting.toggle()
-                    if !selecting { selection.removeAll() }
+                    if !selecting { selection.removeAll(); batchCursorByFilter.removeAll() }
                 }
             }
             .fontWeight(.semibold)
@@ -1890,27 +1893,26 @@ struct ContentView: View {
     }
 
     /// Liquid Glass bottom selection bar:
-    /// - Bottom middle: `Page 15` when no editable action applies, or contextual Editor / Compress / Shrink button covering `Page 15` when items are selected
+    /// - Left: `Select` (opens a number input to sequentially select the next N items each time)
+    /// - Bottom middle: contextual Editor / Compress / Shrink button when items are selected
+    /// - Right: `Delete` (with byte size)
     /// - Top-right corner: live badge showing how many items are selected
     private var selectionBar: some View {
         let k = kinds()
-        let hasEditorAction = k.lives > 0 || k.shots > 0 || k.photos > 0 || k.videos > 0
         return ZStack(alignment: .topTrailing) {
             ZStack {
                 HStack(spacing: 6) {
                     Button {
-                        let allIDs = Set(sections(for: current).flatMap(\.items).map(\.id))
-                        if selection.count == allIDs.count && !allIDs.isEmpty {
-                            selection.removeAll()
-                        } else {
-                            selection = allIDs
-                        }
+                        showSelectCountPrompt = true
                     } label: {
-                        Text("All")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 10)
+                        Text("Select")
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 12)
                             .padding(.vertical, 8)
-                            .background(Color.primary.opacity(0.06), in: Capsule())
+                            .background(Color.primary.opacity(0.08), in: Capsule())
+                            .overlay {
+                                Capsule().strokeBorder(Color.white.opacity(0.32), lineWidth: 0.7)
+                            }
                     }
                     .buttonStyle(.plain)
 
@@ -1936,52 +1938,8 @@ struct ContentView: View {
                     .disabled(selection.isEmpty)
                 }
 
-                // Bottom-middle slot: `Page 15` sits dead-center; when editable items are selected, the Editor button covers it in the center
+                // Bottom-middle slot: contextual editor button covers the center when items are selected
                 ZStack {
-                    Button {
-                        let pageItems = sections(for: current).flatMap(\.items)
-                        guard !pageItems.isEmpty else {
-                            toaster.show("No items on this page")
-                            return
-                        }
-                        let startIdx: Int
-                        if let frac = model.lastScrollFractions[current.rawValue], frac > 0.01 {
-                            startIdx = min(max(Int(frac * Double(pageItems.count - 1)), 0), max(pageItems.count - 1, 0))
-                        } else if let savedID = model.lastScrollIDs[current.rawValue],
-                                  let idx = pageItems.firstIndex(where: { $0.id == savedID }) {
-                            startIdx = idx
-                        } else {
-                            startIdx = 0
-                        }
-                        var picked: [String] = []
-                        picked.reserveCapacity(15)
-                        for i in startIdx..<pageItems.count {
-                            let id = pageItems[i].id
-                            if !selection.contains(id) {
-                                picked.append(id)
-                                if picked.count == 15 { break }
-                            }
-                        }
-                        if picked.isEmpty {
-                            toaster.show("All remaining items selected")
-                        } else {
-                            selection.formUnion(picked)
-                            toaster.show("Selected +\(picked.count) (total \(selection.count))")
-                        }
-                    } label: {
-                        Text("Page 15")
-                            .font(.caption.weight(.bold))
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(Color.primary.opacity(0.08), in: Capsule())
-                            .overlay {
-                                Capsule().strokeBorder(Color.white.opacity(0.32), lineWidth: 0.7)
-                            }
-                    }
-                    .buttonStyle(.plain)
-                    .opacity(hasEditorAction ? 0 : 1)
-                    .allowsHitTesting(!hasEditorAction)
-
                     if k.lives > 0 {
                         Button { startLive() } label: {
                             Label("Live Editor", systemImage: "livephoto")
@@ -2090,6 +2048,55 @@ struct ContentView: View {
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 4)
+        .alert("Select Next Items", isPresented: $showSelectCountPrompt) {
+            TextField("Number to select", text: $selectCountInput)
+                .keyboardType(.numberPad)
+            Button("Cancel", role: .cancel) {}
+            Button("Select") {
+                let trimmed = selectCountInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let count = Int(trimmed), count > 0 {
+                    selectNextBatch(count: count)
+                } else {
+                    toaster.show("Enter a valid number greater than 0")
+                }
+            }
+        } message: {
+            Text("Enter how many more items to select on this page.")
+        }
+    }
+
+    private func selectNextBatch(count batchSize: Int) {
+        let pageItems = sections(for: current).flatMap(\.items)
+        guard !pageItems.isEmpty else {
+            toaster.show("No items on this page")
+            return
+        }
+
+        var cursor = batchCursorByFilter[current] ?? 0
+        if cursor >= pageItems.count { cursor = 0 }
+
+        var picked: [String] = []
+        picked.reserveCapacity(batchSize)
+
+        var idx = cursor
+        var scanned = 0
+        while scanned < pageItems.count && picked.count < batchSize {
+            let id = pageItems[idx].id
+            if !selection.contains(id) {
+                picked.append(id)
+            }
+            idx = (idx + 1) % pageItems.count
+            scanned += 1
+        }
+
+        batchCursorByFilter[current] = idx
+
+        if picked.isEmpty {
+            toaster.show("All items on this page are already selected")
+        } else {
+            selection.formUnion(picked)
+            toaster.show("Selected +\(picked.count) (total \(selection.count))")
+        }
     }
 
     private func selectedItems() -> [MediaItem] {
